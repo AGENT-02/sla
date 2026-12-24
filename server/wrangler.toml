@@ -1,0 +1,16 @@
+name = "snapkm-license-server"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# Create the D1 database once with:
+#   npx wrangler d1 create snapkm-licenses
+# Then paste the returned database_id below:
+[[d1_databases]]
+binding = "DB"
+database_name = "snapkm-licenses"
+database_id = "4970e461-27ad-4907-94c0-1c39b3429f89"
+
+# Set secrets before deploying (never commit secrets to git):
+#   npx wrangler secret put ADMIN_SECRET
+#   npx wrangler secret put SIGNING_SECRET
+#   (Optional) npx wrangler secret put INIT_RVAS_JSON < init_rvas.json
