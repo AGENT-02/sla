@@ -192,7 +192,7 @@ static void LGActivateSnapKM(NSArray<NSString *> *rvaStrings) {
             uintptr_t addr = (uintptr_t)slide + (uintptr_t)rva;
             void *rawPtr = (void *)addr;
 #if __has_feature(ptrauth_calls)
-            rawPtr = ptrauth_sign_unauthenticated(rawPtr, ptrauth_key_asia, 0);
+            rawPtr = ptrauth_sign_unauthenticated(rawPtr, ptrauth_key_function_pointer, 0);
 #endif
             LGInitFunc fn = (LGInitFunc)rawPtr;
             fn(0, NULL, NULL, NULL, NULL);
@@ -450,11 +450,6 @@ static void LGEntryConstructor(void) {
         NSDictionary *cached = LGLoadCachedTokenDict();
         NSArray<NSString *> *validRvas = LGValidateSignedPayload(cached);
 
-        if (validRvas) {
-            // Valid signed token already cached -> activate SnapKM immediately at startup
-            LGActivateSnapKM(validRvas);
-        }
-
         // After UIKit finishes launching, either show the lock screen or do a silent revocation check
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidFinishLaunchingNotification
@@ -462,6 +457,9 @@ static void LGEntryConstructor(void) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (validRvas) {
+                    LGActivateSnapKM(validRvas);
+                }
                 if (!gLGActivated) {
                     LGShowLockScreen(nil);
                 } else if (cached && [cached[@"key"] isKindOfClass:[NSString class]]) {
