@@ -15,7 +15,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile LicenseGate.dylib & package SnapKM.framework
+      - name: Compile RuntimeAuditProbe.dylib & package SnapKM.framework
         env:
           SIGNING_SECRET: ${{ secrets.SIGNING_SECRET }}
         run: |

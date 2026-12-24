@@ -93,7 +93,7 @@ async function handleVerify(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ valid: false, error: "Server signing secret not configured" }, 500);
   }
 
-  let payload: { key?: string; device_id?: string; arch?: string };
+  let payload: { key?: string; device_id?: string; arch?: string; check_only?: boolean };
   try {
     payload = await request.json();
   } catch {
@@ -103,6 +103,7 @@ async function handleVerify(request: Request, env: Env): Promise<Response> {
   const key = (payload.key || "").trim().toUpperCase();
   const deviceId = (payload.device_id || "").trim();
   const arch = payload.arch === "arm64e" ? "arm64e" : "arm64";
+  const checkOnly = payload.check_only === true;
 
   if (!key || !deviceId || deviceId.length < 8 || deviceId.length > 128) {
     return jsonResponse({ valid: false, error: "Missing or invalid key / device_id" }, 400);
@@ -116,7 +117,7 @@ async function handleVerify(request: Request, env: Env): Promise<Response> {
     .first<LicenseRow>();
 
   if (!row) {
-    return jsonResponse({ valid: false, error: "Invalid license key" }, 403);
+    return jsonResponse({ valid: false, revoked: true, error: "Invalid license key" }, 403);
   }
 
   if (row.revoked === 1) {
@@ -126,6 +127,12 @@ async function handleVerify(request: Request, env: Env): Promise<Response> {
   // First activation: bind to this device and compute expiration if duration_days > 0
   let expiresAt = row.expires_at;
   if (!row.device_id) {
+    if (checkOnly) {
+      return jsonResponse(
+        { valid: false, revoked: true, error: "License key was unbound from this device" },
+        403
+      );
+    }
     if (row.duration_days > 0 && expiresAt === 0) {
       expiresAt = now + row.duration_days * 86400;
     }
@@ -137,7 +144,7 @@ async function handleVerify(request: Request, env: Env): Promise<Response> {
   } else {
     if (row.device_id !== deviceId) {
       return jsonResponse(
-        { valid: false, error: "License key is already bound to another device" },
+        { valid: false, revoked: true, error: "License key is already bound to another device" },
         403
       );
     }
@@ -296,7 +303,7 @@ const ADMIN_HTML = `<!doctype html>
   </div>
   <div class="card">
     <table>
-      <thead><tr><th>Key</th><th>Status</th><th>Device</th><th>Expires</th><th>Note</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Key</th><th>Status</th><th>Device</th><th>Expires</th><th>Last Check</th><th>Note</th><th>Actions</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </div>
@@ -324,12 +331,14 @@ async function loadKeys(){
   if(!d.licenses){ alert(d.error || 'Failed'); return; }
   $('rows').innerHTML = d.licenses.map(r => {
     const exp = r.expires_at ? new Date(r.expires_at*1000).toLocaleDateString() : (r.duration_days ? r.duration_days+'d (unused)' : 'Lifetime');
+    const lastChk = r.last_check_at ? new Date(r.last_check_at*1000).toLocaleTimeString() : '—';
     const st = r.revoked ? 'REVOKED' : (r.device_id ? 'ACTIVE' : 'UNUSED');
     return '<tr>' +
       '<td><code>'+r.license_key+'</code></td>' +
       '<td>'+st+'</td>' +
       '<td>'+(r.device_id ? r.device_id.slice(0,8)+'…' : '—')+'</td>' +
       '<td>'+exp+'</td>' +
+      '<td>'+lastChk+'</td>' +
       '<td>'+(r.note||'')+'</td>' +
       '<td class="row">' +
         '<button class="sec" onclick="resetDev(\\''+r.license_key+'\\')">Unbind</button>' +

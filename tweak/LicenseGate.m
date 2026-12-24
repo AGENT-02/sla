@@ -3,6 +3,7 @@
 #import <Security/Security.h>
 #import <CommonCrypto/CommonHMAC.h>
 #import <mach-o/dyld.h>
+#import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -20,12 +21,50 @@
 #define LG_SIGNING_SECRET "REPLACE_WITH_YOUR_SIGNING_SECRET"
 #endif
 
+// Runtime check interval in seconds while app is active (default: 20s)
+#ifndef LG_CHECK_INTERVAL_SECONDS
+#define LG_CHECK_INTERVAL_SECONDS 20
+#endif
+
+// Minimum seconds between foreground/resume re-checks (default: 3s)
+#ifndef LG_MIN_RECHECK_GAP_SECONDS
+#define LG_MIN_RECHECK_GAP_SECONDS 3
+#endif
+
+// Maximum offline grace period since last verified server response (default: 24h)
+#ifndef LG_MAX_OFFLINE_SECONDS
+#define LG_MAX_OFFLINE_SECONDS 86400
+#endif
+
 static NSString *const kLGKeychainService = @"com.snapkm.licensegate.v1";
 static NSString *const kLGAccountDeviceID = @"device_id";
 static NSString *const kLGAccountToken    = @"license_token";
 
 static BOOL gLGActivated = NO;
+static BOOL gLGRevoked = NO;
+static BOOL gLGCheckInFlight = NO;
+static NSString *gLGActiveKey = nil;
+static long long gLGActiveExpiresAt = 0;
+static long long gLGLastOnlineOK = 0;
+static NSTimeInterval gLGLastCheckAttemptMono = 0;
+
 static UIWindow *gLGLockWindow = nil;
+static NSString *gLGPendingLockMessage = nil;
+static BOOL gLGLockPending = NO;
+static dispatch_source_t gLGCheckTimer = nil;
+static dispatch_source_t gLGLockGuardTimer = nil;
+
+typedef void (*LGCopyCodeIMP)(id, SEL, id);
+typedef long long (*LGExpiresAtIMP)(id, SEL);
+static LGCopyCodeIMP gOrigCopyActivatedCode = NULL;
+static LGExpiresAtIMP gOrigBrandingExpiresAt = NULL;
+
+// Forward declarations
+static void LGShowLockScreen(NSString * _Nullable message);
+static void LGHideLockScreen(void);
+static void LGStartRuntimeMonitor(void);
+static void LGPerformRuntimeCheckNow(BOOL force);
+static void LGInstallSnapKMHooks(void);
 
 #pragma mark - Architecture Helper
 
@@ -56,7 +95,7 @@ static NSString *LGKeychainRead(NSString *account) {
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
-static void LGKeychainWrite(NSString *account, NSString *value) {
+static void LGKeychainWrite(NSString *account, NSString * _Nullable value) {
     NSDictionary *baseQuery = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: kLGKeychainService,
@@ -66,6 +105,7 @@ static void LGKeychainWrite(NSString *account, NSString *value) {
     if (!value) return;
 
     NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) return;
     NSDictionary *addQuery = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: kLGKeychainService,
@@ -104,6 +144,7 @@ static BOOL LGConstantTimeEqual(NSString *a, NSString *b) {
     if (!a || !b || a.length != b.length) return NO;
     const char *ca = a.UTF8String;
     const char *cb = b.UTF8String;
+    if (!ca || !cb) return NO;
     size_t len = strlen(ca);
     if (len != strlen(cb)) return NO;
     unsigned char diff = 0;
@@ -113,17 +154,33 @@ static BOOL LGConstantTimeEqual(NSString *a, NSString *b) {
     return diff == 0;
 }
 
+static BOOL LGSafeBool(id val) {
+    if (!val || val == [NSNull null]) return NO;
+    if ([val respondsToSelector:@selector(boolValue)]) {
+        return [val boolValue];
+    }
+    return NO;
+}
+
+static long long LGSafeLongLong(id val) {
+    if (!val || val == [NSNull null]) return 0;
+    if ([val respondsToSelector:@selector(longLongValue)]) {
+        return [val longLongValue];
+    }
+    return 0;
+}
+
 static NSArray<NSString *> *LGValidateSignedPayload(NSDictionary *dict) {
     if (![dict isKindOfClass:[NSDictionary class]]) return nil;
-    if (![dict[@"valid"] boolValue]) return nil;
+    if (!LGSafeBool(dict[@"valid"])) return nil;
 
     NSString *key      = [dict[@"key"] isKindOfClass:[NSString class]] ? dict[@"key"] : nil;
     NSString *deviceID = [dict[@"device_id"] isKindOfClass:[NSString class]] ? dict[@"device_id"] : nil;
     NSString *arch     = [dict[@"arch"] isKindOfClass:[NSString class]] ? dict[@"arch"] : nil;
     NSString *sig      = [dict[@"sig"] isKindOfClass:[NSString class]] ? dict[@"sig"] : nil;
     NSArray  *rvas     = [dict[@"init_rvas"] isKindOfClass:[NSArray class]] ? dict[@"init_rvas"] : nil;
-    long long expiresAt = [dict[@"expires_at"] longLongValue];
-    long long issuedAt  = [dict[@"issued_at"] longLongValue];
+    long long expiresAt = LGSafeLongLong(dict[@"expires_at"]);
+    long long issuedAt  = LGSafeLongLong(dict[@"issued_at"]);
 
     if (!key.length || !deviceID.length || !arch.length || sig.length != 64 || rvas.count == 0) {
         return nil;
@@ -156,6 +213,130 @@ static NSDictionary *LGLoadCachedTokenDict(void) {
     if (!data) return nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
+}
+
+static void LGApplyValidatedTokenState(NSDictionary *dict) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return;
+    NSString *key = [dict[@"key"] isKindOfClass:[NSString class]] ? dict[@"key"] : nil;
+    if (key.length > 0) {
+        gLGActiveKey = [key stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    gLGActiveExpiresAt = LGSafeLongLong(dict[@"expires_at"]);
+    long long issuedAt = LGSafeLongLong(dict[@"issued_at"]);
+    if (issuedAt > gLGLastOnlineOK) {
+        gLGLastOnlineOK = issuedAt;
+    }
+    gLGRevoked = NO;
+}
+
+static NSString * _Nullable LGGetActiveLicenseKey(void) {
+    if (gLGRevoked) return nil;
+    if (gLGActiveKey.length > 0) {
+        return gLGActiveKey;
+    }
+    NSDictionary *cached = LGLoadCachedTokenDict();
+    if (LGValidateSignedPayload(cached)) {
+        LGApplyValidatedTokenState(cached);
+        return gLGActiveKey;
+    }
+    return nil;
+}
+
+#pragma mark - SnapKM UI Hooks (Copy Activated Code & Expiry)
+
+static void LGShowCopiedToastOnController(UIViewController *vc, NSString *text) {
+    if (![vc isKindOfClass:[UIViewController class]] || !vc.view) return;
+    UIView *host = vc.view;
+
+    UILabel *toast = [[UILabel alloc] init];
+    toast.text = text;
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.textColor = [UIColor whiteColor];
+    toast.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.14 alpha:0.90];
+    toast.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    toast.layer.cornerRadius = 16.0;
+    toast.clipsToBounds = YES;
+    toast.alpha = 0.0;
+
+    CGFloat maxW = MAX(140.0, host.bounds.size.width - 64.0);
+    CGSize textSize = [toast sizeThatFits:CGSizeMake(maxW - 32.0, 44.0)];
+    CGFloat w = MIN(maxW, MAX(150.0, textSize.width + 36.0));
+    CGFloat h = 38.0;
+    CGFloat topInset = host.safeAreaInsets.top;
+    toast.frame = CGRectMake((host.bounds.size.width - w) * 0.5, topInset + 16.0, w, h);
+    toast.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+    [host addSubview:toast];
+
+    [UIView animateWithDuration:0.20 animations:^{
+        toast.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.25 animations:^{
+                toast.alpha = 0.0;
+            } completion:^(BOOL done) {
+                [toast removeFromSuperview];
+            }];
+        });
+    }];
+}
+
+static void LGSwizzledCopyActivatedCode(id self, SEL _cmd, id sender) {
+    if ([sender isKindOfClass:[UISwitch class]]) {
+        [(UISwitch *)sender setOn:YES animated:NO];
+    }
+
+    NSString *code = LGGetActiveLicenseKey();
+    if (code.length > 0) {
+        [UIPasteboard generalPasteboard].string = code;
+        if ([self isKindOfClass:[UIViewController class]]) {
+            LGShowCopiedToastOnController((UIViewController *)self, @"تم نسخ الكود");
+        }
+        return;
+    }
+
+    // Fallback to original implementation if LicenseGate has no active key
+    if (gOrigCopyActivatedCode) {
+        gOrigCopyActivatedCode(self, _cmd, sender);
+    }
+}
+
+static long long LGSwizzledBrandingExpiresAt(id self, SEL _cmd) {
+    if (gLGRevoked) {
+        return 0;
+    }
+    if (gLGActiveExpiresAt > 0) {
+        return gLGActiveExpiresAt;
+    }
+    long long orig = gOrigBrandingExpiresAt ? gOrigBrandingExpiresAt(self, _cmd) : 0;
+    if (orig > 0) {
+        return orig;
+    }
+    // Lifetime key (expires_at == 0) while active: avoid displaying "منتهٍ" (expired)
+    if (gLGActivated && gLGActiveKey.length > 0) {
+        return 4102444800LL; // 2100-01-01 UTC
+    }
+    return 0;
+}
+
+static void LGInstallSnapKMHooks(void) {
+    if (!gOrigCopyActivatedCode) {
+        Class kmCls = NSClassFromString(@"KMController");
+        if (kmCls) {
+            Method m = class_getInstanceMethod(kmCls, NSSelectorFromString(@"copyActivatedCode:"));
+            if (m) {
+                gOrigCopyActivatedCode = (LGCopyCodeIMP)method_setImplementation(m, (IMP)LGSwizzledCopyActivatedCode);
+            }
+        }
+    }
+    if (!gOrigBrandingExpiresAt) {
+        Class brandCls = NSClassFromString(@"SKBranding");
+        if (brandCls) {
+            Method m = class_getInstanceMethod(brandCls, NSSelectorFromString(@"expiresAt"));
+            if (m) {
+                gOrigBrandingExpiresAt = (LGExpiresAtIMP)method_setImplementation(m, (IMP)LGSwizzledBrandingExpiresAt);
+            }
+        }
+    }
 }
 
 #pragma mark - SnapKM Activator (Invokes Server-Supplied Initializer RVAs)
@@ -198,34 +379,59 @@ static void LGActivateSnapKM(NSArray<NSString *> *rvaStrings) {
             fn(0, NULL, NULL, NULL, NULL);
         }
         gLGActivated = YES;
+        LGInstallSnapKMHooks();
         NSLog(@"[LicenseGate] SnapKM activated (%lu initializers)", (unsigned long)rvaStrings.count);
     });
 }
 
-#pragma mark - Network Verification
+#pragma mark - Network Verification (No-Cache Ephemeral Session)
 
-static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDictionary * _Nullable validDict, NSString * _Nullable errorMsg, BOOL forceRevoke)) {
-    NSString *urlString = [NSString stringWithFormat:@"%s/api/verify", LG_SERVER_URL];
+static NSURLSession *LGSharedNoCacheSession(void) {
+    static NSURLSession *session = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalAndRemoteCacheData;
+        cfg.URLCache = nil;
+        cfg.timeoutIntervalForRequest = 12.0;
+        cfg.timeoutIntervalForResource = 15.0;
+        session = [NSURLSession sessionWithConfiguration:cfg];
+    });
+    return session;
+}
+
+static void LGVerifyKeyOnline(NSString *licenseKey,
+                              BOOL checkOnly,
+                              void (^completion)(NSDictionary * _Nullable validDict, NSString * _Nullable errorMsg, BOOL forceRevoke)) {
+    NSString *baseUrl = [@LG_SERVER_URL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([baseUrl hasSuffix:@"/"]) {
+        baseUrl = [baseUrl substringToIndex:baseUrl.length - 1];
+    }
+    NSString *urlString = [NSString stringWithFormat:@"%@/api/verify", baseUrl];
     NSURL *url = [NSURL URLWithString:urlString];
     if (!url) {
         completion(nil, @"Invalid server URL configured.", NO);
         return;
     }
 
+    NSString *trimmedKey = [licenseKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSDictionary *body = @{
-        @"key": [licenseKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+        @"key": trimmedKey ?: @"",
         @"device_id": LGGetOrCreateDeviceID(),
         @"arch": LGCurrentArch(),
+        @"check_only": @(checkOnly),
     };
     NSData *jsonBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                      cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData
+                                                  timeoutInterval:12.0];
     req.HTTPMethod = @"POST";
-    req.timeoutInterval = 15.0;
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"no-cache, no-store" forHTTPHeaderField:@"Cache-Control"];
     req.HTTPBody = jsonBody;
 
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+    NSURLSessionDataTask *task = [LGSharedNoCacheSession()
         dataTaskWithRequest:req
           completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if (error || !data) {
@@ -234,10 +440,16 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
             });
             return;
         }
+
+        NSInteger statusCode = [response isKindOfClass:[NSHTTPURLResponse class]]
+            ? [(NSHTTPURLResponse *)response statusCode]
+            : 0;
+
         NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         if (![dict isKindOfClass:[NSDictionary class]]) {
+            BOOL revoked = (statusCode == 401 || statusCode == 403);
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, @"Unexpected server response.", NO);
+                completion(nil, @"Unexpected server response.", revoked);
             });
             return;
         }
@@ -245,14 +457,27 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
         NSArray<NSString *> *rvas = LGValidateSignedPayload(dict);
         if (rvas) {
             NSString *raw = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-            LGKeychainWrite(kLGAccountToken, raw);
+            if (raw.length > 0) {
+                LGKeychainWrite(kLGAccountToken, raw);
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
+                LGApplyValidatedTokenState(dict);
+                gLGLastOnlineOK = (long long)[[NSDate date] timeIntervalSince1970];
                 completion(dict, nil, NO);
             });
         } else {
-            NSString *err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"Invalid or expired license key.";
-            BOOL revoked = [dict[@"revoked"] boolValue] || [dict[@"expired"] boolValue] ||
-                           ([(NSHTTPURLResponse *)response statusCode] == 403);
+            NSString *err = [dict[@"error"] isKindOfClass:[NSString class]]
+                ? dict[@"error"]
+                : @"Invalid or expired license key.";
+            BOOL dictRevoked = LGSafeBool(dict[@"revoked"]);
+            BOOL dictExpired = LGSafeBool(dict[@"expired"]);
+            BOOL dictValid   = LGSafeBool(dict[@"valid"]);
+            long long expAt  = LGSafeLongLong(dict[@"expires_at"]);
+            long long now    = (long long)[[NSDate date] timeIntervalSince1970];
+            BOOL localExp    = (expAt > 0 && now >= expAt);
+            BOOL revoked = dictRevoked || dictExpired || localExp ||
+                           statusCode == 403 || statusCode == 401 ||
+                           (!dictValid && statusCode >= 400 && statusCode < 500);
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(nil, err, revoked);
             });
@@ -261,7 +486,7 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
     [task resume];
 }
 
-#pragma mark - Blocking Activation UI
+#pragma mark - Blocking Activation UI (iOS 16+ Scene-Safe)
 
 @interface LGActivationViewController : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UITextField *keyField;
@@ -269,13 +494,14 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, copy) NSString *initialMessage;
+- (void)updateStatusMessage:(NSString * _Nullable)msg;
 @end
 
 @implementation LGActivationViewController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.04 blue:0.11 alpha:0.97];
+    self.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.04 blue:0.11 alpha:0.98];
 
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -367,6 +593,14 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
     ]];
 }
 
+- (void)updateStatusMessage:(NSString * _Nullable)msg {
+    self.initialMessage = msg;
+    if (self.isViewLoaded && msg.length > 0) {
+        self.statusLabel.textColor = [UIColor colorWithRed:1.0 green:0.45 blue:0.45 alpha:1.0];
+        self.statusLabel.text = msg;
+    }
+}
+
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     [self onActivate];
     return YES;
@@ -393,7 +627,7 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
     [self.spinner startAnimating];
     self.statusLabel.text = @"";
 
-    LGVerifyKeyOnline(key, ^(NSDictionary *validDict, NSString *errorMsg, BOOL forceRevoke) {
+    LGVerifyKeyOnline(key, NO, ^(NSDictionary *validDict, NSString *errorMsg, BOOL forceRevoke) {
         [self.spinner stopAnimating];
         self.activateButton.enabled = YES;
         self.activateButton.alpha = 1.0;
@@ -401,11 +635,14 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
         if (validDict) {
             NSArray<NSString *> *rvas = validDict[@"init_rvas"];
             LGActivateSnapKM(rvas);
+            LGInstallSnapKMHooks();
+            LGStartRuntimeMonitor();
             self.statusLabel.textColor = [UIColor colorWithRed:0.45 green:0.95 blue:0.65 alpha:1.0];
             self.statusLabel.text = @"Activated! Restart the app once if any startup menu hooks need a fresh launch.";
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                gLGLockWindow.hidden = YES;
-                gLGLockWindow = nil;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!gLGRevoked) {
+                    LGHideLockScreen();
+                }
             });
         } else {
             self.statusLabel.textColor = [UIColor colorWithRed:1.0 green:0.45 blue:0.45 alpha:1.0];
@@ -416,29 +653,189 @@ static void LGVerifyKeyOnline(NSString *licenseKey, void (^completion)(NSDiction
 
 @end
 
+static UIWindowScene * _Nullable LGFindBestWindowScene(void) {
+    UIWindowScene *fallback = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        if (ws.activationState == UISceneActivationStateForegroundActive) {
+            return ws;
+        }
+        if (ws.activationState == UISceneActivationStateForegroundInactive) {
+            fallback = ws;
+        } else if (!fallback) {
+            fallback = ws;
+        }
+    }
+    return fallback;
+}
+
+static void LGStartLockGuardTimer(void) {
+    if (gLGLockGuardTimer) return;
+    gLGLockGuardTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(gLGLockGuardTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                              (uint64_t)(1.0 * NSEC_PER_SEC),
+                              (uint64_t)(0.2 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(gLGLockGuardTimer, ^{
+        if (!gLGLockPending && !gLGLockWindow) return;
+        UIWindowScene *scene = LGFindBestWindowScene();
+        if (!gLGLockWindow) {
+            if (scene) {
+                LGShowLockScreen(gLGPendingLockMessage);
+            }
+            return;
+        }
+        if (scene && gLGLockWindow.windowScene != scene) {
+            gLGLockWindow.windowScene = scene;
+            gLGLockWindow.frame = scene.coordinateSpace.bounds;
+        }
+        if (gLGLockWindow.hidden) {
+            gLGLockWindow.hidden = NO;
+            gLGLockWindow.windowLevel = UIWindowLevelAlert + 100.0;
+            [gLGLockWindow makeKeyAndVisible];
+        }
+    });
+    dispatch_resume(gLGLockGuardTimer);
+}
+
+static void LGStopLockGuardTimer(void) {
+    if (gLGLockGuardTimer) {
+        dispatch_source_cancel(gLGLockGuardTimer);
+        gLGLockGuardTimer = nil;
+    }
+}
+
+static void LGHideLockScreen(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gLGLockPending = NO;
+        gLGPendingLockMessage = nil;
+        LGStopLockGuardTimer();
+        if (gLGLockWindow) {
+            gLGLockWindow.hidden = YES;
+            gLGLockWindow.windowScene = nil;
+            gLGLockWindow = nil;
+        }
+    });
+}
+
 static void LGShowLockScreen(NSString * _Nullable message) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gLGLockWindow) return;
-        UIWindowScene *activeScene = nil;
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]] &&
-                (scene.activationState == UISceneActivationStateForegroundActive ||
-                 scene.activationState == UISceneActivationStateForegroundInactive)) {
-                activeScene = (UIWindowScene *)scene;
-                break;
-            }
+        gLGLockPending = YES;
+        if (message.length > 0) {
+            gLGPendingLockMessage = [message copy];
+        }
+        LGStartLockGuardTimer();
+
+        UIWindowScene *activeScene = LGFindBestWindowScene();
+        if (!activeScene) {
+            // Scene not connected yet; guard timer & scene activation observer will present it immediately once ready
+            return;
         }
 
-        UIWindow *win = activeScene
-            ? [[UIWindow alloc] initWithWindowScene:activeScene]
-            : [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        if (gLGLockWindow) {
+            if (gLGLockWindow.windowScene != activeScene) {
+                gLGLockWindow.windowScene = activeScene;
+                gLGLockWindow.frame = activeScene.coordinateSpace.bounds;
+            }
+            if ([gLGLockWindow.rootViewController isKindOfClass:[LGActivationViewController class]]) {
+                [(LGActivationViewController *)gLGLockWindow.rootViewController updateStatusMessage:gLGPendingLockMessage];
+            }
+            gLGLockWindow.hidden = NO;
+            gLGLockWindow.windowLevel = UIWindowLevelAlert + 100.0;
+            [gLGLockWindow makeKeyAndVisible];
+            return;
+        }
+
+        UIWindow *win = [[UIWindow alloc] initWithWindowScene:activeScene];
+        win.frame = activeScene.coordinateSpace.bounds;
+        win.userInteractionEnabled = YES;
 
         LGActivationViewController *vc = [[LGActivationViewController alloc] init];
-        vc.initialMessage = message;
+        vc.initialMessage = gLGPendingLockMessage;
         win.rootViewController = vc;
         win.windowLevel = UIWindowLevelAlert + 100.0;
         [win makeKeyAndVisible];
         gLGLockWindow = win;
+    });
+}
+
+#pragma mark - Runtime Revocation Enforcement & Periodic Monitor
+
+static void LGEnforceRevocation(NSString * _Nullable message) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gLGRevoked = YES;
+        gLGActiveKey = nil;
+        gLGActiveExpiresAt = 0;
+        LGKeychainWrite(kLGAccountToken, nil);
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ud removeObjectForKey:@"SKLicenseCode"];
+        [ud removeObjectForKey:@"SKLicenseExpiry"];
+        [ud synchronize];
+        LGShowLockScreen(message ?: @"Your license key is no longer active.");
+    });
+}
+
+static void LGPerformRuntimeCheckNow(BOOL force) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gLGCheckInFlight) return;
+        if (gLGRevoked || gLGLockWindow != nil) return;
+
+        NSString *key = LGGetActiveLicenseKey();
+        if (!key.length) {
+            LGShowLockScreen(nil);
+            return;
+        }
+
+        // 1. Immediate local expiry check (works offline)
+        long long now = (long long)[[NSDate date] timeIntervalSince1970];
+        if (gLGActiveExpiresAt > 0 && now >= gLGActiveExpiresAt) {
+            LGEnforceRevocation(@"License key has expired.");
+            return;
+        }
+
+        // 2. Throttle non-forced rapid triggers
+        NSTimeInterval monoNow = [[NSProcessInfo processInfo] systemUptime];
+        if (!force && (monoNow - gLGLastCheckAttemptMono) < (NSTimeInterval)LG_MIN_RECHECK_GAP_SECONDS) {
+            return;
+        }
+        gLGLastCheckAttemptMono = monoNow;
+        gLGCheckInFlight = YES;
+
+        LGVerifyKeyOnline(key, YES, ^(NSDictionary *validDict, NSString *errorMsg, BOOL forceRevoke) {
+            gLGCheckInFlight = NO;
+            if (validDict) {
+                return;
+            }
+            if (forceRevoke) {
+                LGEnforceRevocation(errorMsg ?: @"Your license key has been revoked.");
+                return;
+            }
+            // Network/transient failure: enforce max offline grace window so revoked devices
+            // cannot stay offline indefinitely to bypass revocation.
+            long long checkNow = (long long)[[NSDate date] timeIntervalSince1970];
+            if (gLGLastOnlineOK > 0 && (checkNow - gLGLastOnlineOK) > (long long)LG_MAX_OFFLINE_SECONDS) {
+                LGEnforceRevocation(@"Unable to verify license online. Please reconnect to the internet.");
+            }
+        });
+    });
+}
+
+static void LGStartRuntimeMonitor(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gLGCheckTimer) return;
+        gLGCheckTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        uint64_t intervalNs = (uint64_t)LG_CHECK_INTERVAL_SECONDS * NSEC_PER_SEC;
+        dispatch_source_set_timer(gLGCheckTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs),
+                                  intervalNs,
+                                  (uint64_t)(2 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(gLGCheckTimer, ^{
+            if ([UIApplication sharedApplication].applicationState != UIApplicationStateBackground) {
+                LGPerformRuntimeCheckNow(NO);
+            }
+        });
+        dispatch_resume(gLGCheckTimer);
     });
 }
 
@@ -447,31 +844,84 @@ static void LGShowLockScreen(NSString * _Nullable message) {
 __attribute__((constructor))
 static void LGEntryConstructor(void) {
     @autoreleasepool {
+        LGInstallSnapKMHooks();
+
         NSDictionary *cached = LGLoadCachedTokenDict();
         NSArray<NSString *> *validRvas = LGValidateSignedPayload(cached);
 
-        // After UIKit finishes launching, either show the lock screen or do a silent revocation check
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:UIApplicationDidFinishLaunchingNotification
+        if (validRvas) {
+            LGApplyValidatedTokenState(cached);
+            // Valid signed token already cached -> activate SnapKM immediately at startup
+            LGActivateSnapKM(validRvas);
+        }
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+
+        // 1. Launch: either show lock screen or immediately verify online + start periodic heartbeat
+        [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (validRvas) {
-                    LGActivateSnapKM(validRvas);
-                }
-                if (!gLGActivated) {
-                    LGShowLockScreen(nil);
-                } else if (cached && [cached[@"key"] isKindOfClass:[NSString class]]) {
-                    // Silent background revocation/expiry check
-                    LGVerifyKeyOnline(cached[@"key"], ^(NSDictionary *validDict, NSString *errorMsg, BOOL forceRevoke) {
-                        if (forceRevoke) {
-                            LGKeychainWrite(kLGAccountToken, nil);
-                            LGShowLockScreen(errorMsg ?: @"Your license key is no longer active.");
-                        }
-                    });
-                }
-            });
+            LGInstallSnapKMHooks();
+            if (!gLGActivated) {
+                LGShowLockScreen(nil);
+            } else {
+                LGStartRuntimeMonitor();
+                LGPerformRuntimeCheckNow(YES);
+            }
+        }];
+
+        // 2. Foreground / active transitions: immediately re-check revocation & keep lock window on top
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            if (gLGRevoked || !gLGActivated || gLGLockPending) {
+                LGShowLockScreen(gLGPendingLockMessage);
+            } else {
+                LGPerformRuntimeCheckNow(YES);
+            }
+        }];
+
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            LGInstallSnapKMHooks();
+            if (gLGRevoked || !gLGActivated || gLGLockPending) {
+                LGShowLockScreen(gLGPendingLockMessage);
+            } else {
+                LGStartRuntimeMonitor();
+                LGPerformRuntimeCheckNow(NO);
+            }
+        }];
+
+        // 3. Scene activation: attach pending lock window immediately when first UIWindowScene connects
+        [nc addObserverForName:UISceneDidActivateNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            if (gLGRevoked || !gLGActivated || gLGLockPending) {
+                LGShowLockScreen(gLGPendingLockMessage);
+            }
+        }];
+
+        // 4. Prevent host app windows (below alert level) from covering the lock screen while locked,
+        // without interfering with iOS keyboard or system paste-permission alerts.
+        [nc addObserverForName:UIWindowDidBecomeKeyNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            UIWindow *other = [note.object isKindOfClass:[UIWindow class]] ? (UIWindow *)note.object : nil;
+            if (gLGLockWindow && other && other != gLGLockWindow && other.windowLevel < UIWindowLevelAlert) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (gLGLockWindow && !gLGLockWindow.isKeyWindow) {
+                        gLGLockWindow.hidden = NO;
+                        gLGLockWindow.windowLevel = UIWindowLevelAlert + 100.0;
+                        [gLGLockWindow makeKeyAndVisible];
+                    }
+                });
+            }
         }];
     }
 }
