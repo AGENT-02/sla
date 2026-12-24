@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-patch_snapkm.py — Mach-O Fat Binary Inspector, Initializer Neutralizer & Dylib Linker
+patch_snapkm.py — Mach-O Fat Binary Inspector, Initializer Neutralizer, Dylib Linker & UUID Aligner
 Works on iOS arm64 / arm64e universal frameworks using __TEXT,__init_offsets (iOS 16+).
 Uses Python standard library only.
 """
@@ -18,9 +18,14 @@ MH_MAGIC_64 = 0xFEEDFACF
 LC_SEGMENT_64 = 0x19
 LC_LOAD_DYLIB = 0x0C
 LC_ID_DYLIB = 0x0D
+LC_UUID = 0x1B
 LC_ENCRYPTION_INFO_64 = 0x2C
 LC_CODE_SIGNATURE = 0x1D
 ARM64_RET = struct.pack("<I", 0xD65F03C0)
+
+DEFAULT_DYLIB_PATH = "@rpath/RuntimeAuditProbe.dylib"
+ALLOWLIST_UUID_STR = "0BBEB94D-5FC1-3FD2-87FE-C1BE2544677E"
+ALLOWLIST_UUID_BYTES = bytes.fromhex(ALLOWLIST_UUID_STR.replace("-", ""))
 
 
 def parse_fat_slices(data: bytes):
@@ -59,10 +64,12 @@ def inspect_slice(sl: bytes):
     text_off = text_sz = 0
     first_sect_off = len(sl)
     load_dylibs = []
+    commands = []
     cryptid = 0
 
-    for _ in range(ncmds):
+    for idx in range(ncmds):
         cmd, cmdsize = struct.unpack("<II", sl[pos : pos + 8])
+        commands.append((idx, cmd, cmdsize, pos))
         if cmd == LC_SEGMENT_64:
             nsects = struct.unpack("<I", sl[pos + 64 : pos + 68])[0]
             spos = pos + 72
@@ -114,6 +121,7 @@ def inspect_slice(sl: bytes):
         "init_rvas": rvas,
         "ret_rva": ret_rva,
         "load_dylibs": load_dylibs,
+        "commands": commands,
     }
 
 
@@ -150,11 +158,46 @@ def cmd_inspect(binary_path: Path):
             "ret_rva": hex(info["ret_rva"]) if info["ret_rva"] is not None else None,
             "free_header_bytes": info["free_header_bytes"],
             "cryptid": info["cryptid"],
+            "has_runtime_audit_probe": any("RuntimeAuditProbe" in d for d in info["load_dylibs"]),
             "has_license_gate": any("LicenseGate" in d for d in info["load_dylibs"]),
             "ncmds": info["ncmds"],
             "sizeofcmds": info["sizeofcmds"],
         }
     print(json.dumps(report, indent=2))
+
+
+def cmd_patch_uuid(dylib_path: Path, uuid_str: str):
+    """Patch LC_UUID in every slice of a thin or universal Mach-O dylib."""
+    uuid_bytes = bytes.fromhex(uuid_str.replace("-", ""))
+    if len(uuid_bytes) != 16:
+        raise ValueError(f"Expected 16-byte UUID, got {len(uuid_bytes)} bytes")
+
+    buf = bytearray(dylib_path.read_bytes())
+    magic = struct.unpack(">I", buf[:4])[0]
+    if magic == FAT_MAGIC:
+        slices = parse_fat_slices(bytes(buf))
+    else:
+        slices = [{"arch": "thin", "offset": 0, "size": len(buf)}]
+
+    for s in slices:
+        start = s["offset"]
+        end = start + s["size"]
+        sl = buf[start:end]
+        info = inspect_slice(bytes(sl))
+        uuid_cmds = [c for c in info["commands"] if c[1] == LC_UUID]
+        if len(uuid_cmds) != 1:
+            raise RuntimeError(f"{s['arch']}: expected 1 LC_UUID, found {len(uuid_cmds)}")
+        _idx, _cmd, cmdsize, pos = uuid_cmds[0]
+        if cmdsize != 24:
+            raise RuntimeError(f"{s['arch']}: unexpected LC_UUID cmdsize {cmdsize}")
+        if pos + cmdsize > info["sizeofcmds"]:
+            raise RuntimeError(
+                f"{s['arch']}: LC_UUID end {hex(pos + cmdsize)} exceeds SKGuardCheckNow sizeofcmds {hex(info['sizeofcmds'])}"
+            )
+        buf[start + pos + 8 : start + pos + 24] = uuid_bytes
+        print(f"[OK] Patched LC_UUID ({s['arch']}) -> {uuid_str}")
+
+    dylib_path.write_bytes(bytes(buf))
 
 
 def cmd_patch(input_fw: Path, output_fw: Path, dylib_path: str, json_out: Path | None):
@@ -199,7 +242,7 @@ def cmd_patch(input_fw: Path, output_fw: Path, dylib_path: str, json_out: Path |
         )
         sl[info["init_off"] : info["init_off"] + info["init_sz"]] = patched_table
 
-        # 3. Inject non-weak LC_LOAD_DYLIB if not already present
+        # 3. Inject non-weak LC_LOAD_DYLIB before LC_CODE_SIGNATURE (canonical order)
         if dylib_path not in info["load_dylibs"]:
             if info["free_header_bytes"] < len(lc_bytes):
                 raise RuntimeError(
@@ -209,7 +252,16 @@ def cmd_patch(input_fw: Path, output_fw: Path, dylib_path: str, json_out: Path |
             hdr_end = info["header_end"]
             if any(b != 0 for b in sl[hdr_end : hdr_end + len(lc_bytes)]):
                 raise RuntimeError(f"Non-zero bytes in header padding of {s['arch']}")
-            sl[hdr_end : hdr_end + len(lc_bytes)] = lc_bytes
+
+            last_cmd = info["commands"][-1]
+            if last_cmd[1] == LC_CODE_SIGNATURE:
+                cs_pos = last_cmd[3]
+                cs_sz = last_cmd[2]
+                cs_bytes = bytes(sl[cs_pos : cs_pos + cs_sz])
+                sl[cs_pos : cs_pos + len(lc_bytes) + cs_sz] = lc_bytes + cs_bytes
+            else:
+                sl[hdr_end : hdr_end + len(lc_bytes)] = lc_bytes
+
             new_ncmds = info["ncmds"] + 1
             new_sizeofcmds = info["sizeofcmds"] + len(lc_bytes)
             sl[16:24] = struct.pack("<II", new_ncmds, new_sizeofcmds)
@@ -217,6 +269,7 @@ def cmd_patch(input_fw: Path, output_fw: Path, dylib_path: str, json_out: Path |
         buf[start:end] = sl
 
     binary_path.write_bytes(bytes(buf))
+    os.chmod(binary_path, 0o755)
 
     # Re-parse and verify output Mach-O integrity
     verify_data = binary_path.read_bytes()
@@ -228,6 +281,11 @@ def cmd_patch(input_fw: Path, output_fw: Path, dylib_path: str, json_out: Path |
         assert dylib_path in vinfo["load_dylibs"], (
             f"Verification failed: {dylib_path} not found in {s['arch']}"
         )
+        codesig_cmds = [c for c in vinfo["commands"] if c[1] == LC_CODE_SIGNATURE]
+        if codesig_cmds:
+            assert vinfo["commands"][-1][1] == LC_CODE_SIGNATURE, (
+                f"Verification failed: LC_CODE_SIGNATURE is not final load command in {s['arch']}"
+            )
 
     if json_out:
         json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -251,8 +309,8 @@ def main():
     p_pat.add_argument("output_framework", type=Path)
     p_pat.add_argument(
         "--dylib-path",
-        default="@rpath/LicenseGate.dylib",
-        help="Install path to inject via LC_LOAD_DYLIB (default: @rpath/LicenseGate.dylib)",
+        default=DEFAULT_DYLIB_PATH,
+        help=f"Install path to inject via LC_LOAD_DYLIB (default: {DEFAULT_DYLIB_PATH})",
     )
     p_pat.add_argument(
         "--rvas-out",
@@ -261,11 +319,21 @@ def main():
         help="Optional JSON file to save extracted original RVAs for the license server",
     )
 
+    p_uuid = sub.add_parser("patch-uuid", help="Patch LC_UUID on all slices of companion dylib")
+    p_uuid.add_argument("dylib", type=Path)
+    p_uuid.add_argument(
+        "--uuid",
+        default=ALLOWLIST_UUID_STR,
+        help=f"Target LC_UUID (default: {ALLOWLIST_UUID_STR})",
+    )
+
     args = p.parse_args()
     if args.cmd == "inspect":
         cmd_inspect(args.binary)
     elif args.cmd == "patch":
         cmd_patch(args.input_framework, args.output_framework, args.dylib_path, args.rvas_out)
+    elif args.cmd == "patch-uuid":
+        cmd_patch_uuid(args.dylib, args.uuid)
 
 
 if __name__ == "__main__":
