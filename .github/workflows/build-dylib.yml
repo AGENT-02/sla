@@ -1,0 +1,33 @@
+name: Build Licensed SnapKM.framework (macOS Xcode)
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "Your deployed Cloudflare Worker URL (e.g. https://snapkm-license-server.xxx.workers.dev)"
+        required: true
+        type: string
+
+jobs:
+  build-ios-dylib:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile LicenseGate.dylib & package SnapKM.framework
+        env:
+          SIGNING_SECRET: ${{ secrets.SIGNING_SECRET }}
+        run: |
+          if [ -z "$SIGNING_SECRET" ]; then
+            echo "ERROR: Add SIGNING_SECRET in GitHub repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          chmod +x tweak/build_macos.sh
+          ./tweak/build_macos.sh "${{ inputs.server_url }}" "$SIGNING_SECRET"
+
+      - name: Upload finished SnapKM.framework.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: SnapKM-Licensed-Framework
+          path: dist/SnapKM.framework.zip
