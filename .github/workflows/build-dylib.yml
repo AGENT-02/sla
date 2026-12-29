@@ -4,18 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       server_url:
-        description: "Your deployed Cloudflare Worker URL (e.g. https://snapkm-license-server.xxx.workers.dev)"
+        description: "Your deployed Cloudflare Worker URL (e.g. https://snapkm-license-server.snapkm.workers.dev)"
         required: true
+        default: "https://snapkm-license-server.snapkm.workers.dev"
         type: string
 
 jobs:
-  build-ios-dylib:
+  build-single-binary-framework:
     runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile RuntimeAuditProbe.dylib & package SnapKM.framework
+      - name: Build & Merge LicenseGate into Single-Binary SnapKM.framework
         env:
           SIGNING_SECRET: ${{ secrets.SIGNING_SECRET }}
         run: |
@@ -23,11 +24,12 @@ jobs:
             echo "ERROR: Add SIGNING_SECRET in GitHub repo Settings -> Secrets and variables -> Actions."
             exit 1
           fi
-          chmod +x tweak/build_macos.sh
+          chmod +x tweak/build_macos.sh scripts/macho_merger.py
           ./tweak/build_macos.sh "${{ inputs.server_url }}" "$SIGNING_SECRET"
 
-      - name: Upload finished SnapKM.framework.zip
+      - name: Upload Single-Binary SnapKM.framework.zip (Ready for ESign)
         uses: actions/upload-artifact@v4
         with:
           name: SnapKM-Licensed-Framework
           path: dist/SnapKM.framework.zip
+          retention-days: 30
