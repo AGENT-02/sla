@@ -83,12 +83,18 @@ static void LGSecureZero(void *ptr, size_t len) {
 }
 
 #if defined(LG_USE_OBFUSCATED_SECRETS)
+__attribute__((noinline))
 static void LGDecodeObf(const unsigned char *data, const unsigned char *mask,
                         unsigned int len, char *out, size_t outCap) {
     if (!out || outCap == 0) return;
+    const volatile unsigned char *vd = (const volatile unsigned char *)data;
+    const volatile unsigned char *vm = (const volatile unsigned char *)mask;
     size_t n = (len < outCap - 1) ? (size_t)len : (outCap - 1);
     for (size_t i = 0; i < n; i++) {
-        out[i] = (char)(data[i] ^ mask[i]);
+        unsigned char d = vd[i];
+        unsigned char m = vm[i];
+        __asm__ volatile("" : "+r"(d), "+r"(m));
+        out[i] = (char)(d ^ m);
     }
     out[n] = '\0';
 }
