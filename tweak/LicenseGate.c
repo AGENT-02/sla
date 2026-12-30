@@ -14,6 +14,7 @@
  *     __TEXT,__init_offsets[0] by MachOMerger.
  */
 
+#include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
@@ -29,21 +30,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
 
 /* =========================================================================
- * Build Configuration
+ * Build Configuration (XOR-Obfuscated Secrets at Build Time)
  * ========================================================================= */
 
+#if defined(LG_USE_OBFUSCATED_SECRETS)
+#include "lg_secrets_gen.h"
+#else
 #ifndef LG_SERVER_URL
 #define LG_SERVER_URL "https://REPLACE_WITH_YOUR_WORKER.workers.dev"
 #endif
-
 #ifndef LG_SIGNING_SECRET
 #define LG_SIGNING_SECRET "REPLACE_WITH_YOUR_SIGNING_SECRET"
+#endif
+#ifndef LG_STORE_URL
+#define LG_STORE_URL "https://toopa1.com"
+#endif
+#ifndef LG_BUILD_NUMBER
+#define LG_BUILD_NUMBER 1
+#endif
+#ifndef LG_APP_VERSION
+#define LG_APP_VERSION "1.0.0"
+#endif
 #endif
 
 #ifndef LG_CHECK_INTERVAL_SECONDS
@@ -61,6 +76,42 @@
 static const char *const kLGKeychainService = "com.snapkm.licensegate.v1";
 static const char *const kLGAccountDeviceID = "device_id";
 static const char *const kLGAccountToken    = "license_token";
+
+static void LGSecureZero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) *p++ = 0;
+}
+
+#if defined(LG_USE_OBFUSCATED_SECRETS)
+static void LGDecodeObf(const unsigned char *data, const unsigned char *mask,
+                        unsigned int len, char *out, size_t outCap) {
+    if (!out || outCap == 0) return;
+    size_t n = (len < outCap - 1) ? (size_t)len : (outCap - 1);
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (char)(data[i] ^ mask[i]);
+    }
+    out[n] = '\0';
+}
+static void LGGetServerURLCStr(char *out, size_t cap) {
+    LGDecodeObf(kLGObfServerURL_DATA, kLGObfServerURL_MASK, kLGObfServerURL_LEN, out, cap);
+}
+static void LGGetSigningSecretCStr(char *out, size_t cap) {
+    LGDecodeObf(kLGObfSigningSecret_DATA, kLGObfSigningSecret_MASK, kLGObfSigningSecret_LEN, out, cap);
+}
+static void LGGetStoreURLCStr(char *out, size_t cap) {
+    LGDecodeObf(kLGObfStoreURL_DATA, kLGObfStoreURL_MASK, kLGObfStoreURL_LEN, out, cap);
+}
+#else
+static void LGGetServerURLCStr(char *out, size_t cap) {
+    snprintf(out, cap, "%s", LG_SERVER_URL);
+}
+static void LGGetSigningSecretCStr(char *out, size_t cap) {
+    snprintf(out, cap, "%s", LG_SIGNING_SECRET);
+}
+static void LGGetStoreURLCStr(char *out, size_t cap) {
+    snprintf(out, cap, "%s", LG_STORE_URL);
+}
+#endif
 
 /* =========================================================================
  * External Runtime & UIKit Symbols (already linked by SnapKM)
@@ -303,12 +354,18 @@ static inline id lg_trim(id nsstr) {
 
 static BOOL gLGActivated = NO;
 static BOOL gLGRevoked = NO;
+static BOOL gLGUpdateRequired = NO;
+static BOOL gLGBanned = NO;
+static volatile int gLGTamperTriggered = 0;
 static BOOL gLGCheckInFlight = NO;
 static volatile int gLGHasActiveKey = 0;
 static id gLGActiveKey = nil;
 static long long gLGActiveExpiresAt = 0;
 static long long gLGLastOnlineOK = 0;
 static double gLGLastCheckAttemptMono = 0.0;
+static id gLGUpdateMessage = nil;
+static id gLGStoreURL = nil;
+static char gLGCachedBinaryHashHex[65] = {0};
 
 static id gLGLockWindow = nil;
 static id gLGPendingLockMessage = nil;
@@ -326,8 +383,12 @@ static LGCopyCodeIMP gOrigCopyActivatedCode = NULL;
 static LGExpiresAtIMP gOrigBrandingExpiresAt = NULL;
 
 /* Associated-object keys (unique addresses in __DATA) */
+static char kAssocTitleLabel;
+static char kAssocSubtitleLabel;
 static char kAssocKeyField;
+static char kAssocPasteButton;
 static char kAssocActivateButton;
+static char kAssocBuyButton;
 static char kAssocStatusLabel;
 static char kAssocSpinner;
 static char kAssocInitialMessage;
@@ -342,6 +403,13 @@ static void LGStartRuntimeMonitor(void);
 static void LGPerformRuntimeCheckNow(BOOL force);
 static void LGInstallSnapKMHooks(void);
 static void LGEnsureDynamicClasses(void);
+static id LGSharedNoCacheSession(void);
+static BOOL LGVerifyIntegrityOrDie(void);
+static void LGTriggerTamperBanAndCrash(const char *reason, const char *actualHashHex);
+static void LGEnforceForcedUpdate(id message, id storeUrl);
+static void LGEnforcePermanentBan(id message);
+static void LGCheckUpdateOnline(void);
+static void LGVC_applyMode(id self);
 
 /* =========================================================================
  * Architecture Helper
@@ -547,8 +615,11 @@ static id LGValidateSignedPayload(id dict) {
     snprintf(canonical, canonLen, "%s|%s|%s|%lld|%lld|%s",
              cKey, cDev, cArch, expiresAt, issuedAt, cCsv);
 
+    char secretBuf[256];
+    LGGetSigningSecretCStr(secretBuf, sizeof(secretBuf));
     char expectedSig[65];
-    LGHmacSha256HexCStr(LG_SIGNING_SECRET, canonical, expectedSig);
+    LGHmacSha256HexCStr(secretBuf, canonical, expectedSig);
+    LGSecureZero(secretBuf, sizeof(secretBuf));
     free(canonical);
 
     if (!LGConstantTimeEqualCStr(cSig, expectedSig)) {
@@ -1002,7 +1073,257 @@ static void LGActivateSnapKM(id rvaStrings) {
 }
 
 /* =========================================================================
- * Network Verification (No-Cache Ephemeral NSURLSession via Dynamic Delegate)
+ * Byte-Level Anti-Tamper Integrity Seal, Anti-Debug & Permanent HWID Ban
+ * ========================================================================= */
+
+typedef struct __attribute__((packed)) {
+    uint8_t  magic[8];          /* "LGSEAL10" */
+    uint32_t text_start;        /* 0x1800 (skips ESign-rewritten Mach-O header) */
+    uint32_t text_len;          /* host __TEXT filesize - 0x1800 */
+    uint32_t lg_text_rva;       /* __LG_TEXT vmaddr */
+    uint32_t lg_text_len;       /* __LG_TEXT filesize */
+    uint8_t  xor_mask[32];      /* random per-build 32-byte XOR mask */
+    uint8_t  masked_sha256[32]; /* SHA256(__TEXT[0x1800:] || __LG_TEXT) ^ xor_mask */
+} LGIntegritySeal;
+
+__attribute__((used))
+static volatile LGIntegritySeal gLGIntegritySeal = {
+    { 'L', 'G', 'S', 'E', 'A', 'L', '1', '0' },
+    0, 0, 0, 0,
+    { 0 },
+    { 0 }
+};
+
+static BOOL LGCaseInsensitiveContains(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !needle[0]) return NO;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return YES;
+    }
+    return NO;
+}
+
+static BOOL LGDetectDebuggerOrTools(const char **reasonOut) {
+    /* 1. Active debugger check via sysctl P_TRACED */
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    struct kinfo_proc info;
+    memset(&info, 0, sizeof(info));
+    size_t size = sizeof(info);
+    if (sysctl(mib, 4, &info, &size, NULL, 0) == 0) {
+        if ((info.kp_proc.p_flag & P_TRACED) != 0) {
+            if (reasonOut) *reasonOut = "debugger_attached";
+            return YES;
+        }
+    }
+
+    /* 2. Known reverse-engineering / instrumentation dylibs */
+    static const char *const kBadImgs[5] = {
+        "FridaGadget",
+        "frida-agent",
+        "SSLKillSwitch",
+        "Cycript",
+        "RevealServer",
+    };
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        for (int k = 0; k < 5; k++) {
+            if (LGCaseInsensitiveContains(name, kBadImgs[k])) {
+                if (reasonOut) *reasonOut = "reverse_tool_loaded";
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static BOOL LGComputeRuntimeHashHex(char hexOut[65]) {
+    if (hexOut) hexOut[0] = '\0';
+
+    BOOL found = NO;
+    intptr_t base = LGFindSnapKMSlide(&found);
+    if (!found || base == 0) return NO;
+
+    uint32_t textStart = gLGIntegritySeal.text_start;
+    uint32_t textLen   = gLGIntegritySeal.text_len;
+    uint32_t lgRva     = gLGIntegritySeal.lg_text_rva;
+    uint32_t lgLen     = gLGIntegritySeal.lg_text_len;
+
+    if (textStart != 0x1800u || textLen < 0x4000u || lgRva == 0u || lgLen < 0x1000u) {
+        return NO;
+    }
+
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, (const void *)((uintptr_t)base + (uintptr_t)textStart), (CC_LONG)textLen);
+    CC_SHA256_Update(&ctx, (const void *)((uintptr_t)base + (uintptr_t)lgRva), (CC_LONG)lgLen);
+    CC_SHA256_Final(digest, &ctx);
+
+    static const char hexDigits[16] = "0123456789abcdef";
+    char localHex[65];
+    for (int i = 0; i < 32; i++) {
+        localHex[i * 2]     = hexDigits[(digest[i] >> 4) & 0x0f];
+        localHex[i * 2 + 1] = hexDigits[digest[i] & 0x0f];
+    }
+    localHex[64] = '\0';
+    memcpy(gLGCachedBinaryHashHex, localHex, 65);
+    if (hexOut) memcpy(hexOut, localHex, 65);
+
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) {
+        uint8_t expected = gLGIntegritySeal.masked_sha256[i] ^ gLGIntegritySeal.xor_mask[i];
+        diff |= (uint8_t)(digest[i] ^ expected);
+    }
+    return (diff == 0);
+}
+
+static void LGHardCrashWork(void *unused) {
+    (void)unused;
+    __builtin_trap();
+    *(volatile uint64_t *)0 = 0xDEADBEEF00000001ULL;
+    _exit(137);
+}
+
+static id LGBuildEndpointURL(const char *path) {
+    char urlBuf[320];
+    LGGetServerURLCStr(urlBuf, sizeof(urlBuf));
+    id baseUrl = lg_trim(lg_str(urlBuf));
+    LGSecureZero(urlBuf, sizeof(urlBuf));
+    while (baseUrl && msg_bool_1(baseUrl, "hasSuffix:", lg_str("/"))) {
+        unsigned long len = msg_uint_0(baseUrl, "length");
+        baseUrl = msg_id_uint(baseUrl, "substringToIndex:", len - 1);
+    }
+    id full = baseUrl ? msg_id_1(baseUrl, "stringByAppendingString:", lg_str(path)) : nil;
+    return full ? msg_id_1((id)lg_cls("NSURL"), "URLWithString:", full) : nil;
+}
+
+typedef struct {
+    char reason[64];
+    char key[128];
+} LGTamperReportArgs;
+
+static void LGFireTamperReportWork(void *raw) {
+    void *pool = objc_autoreleasePoolPush();
+    LGTamperReportArgs *args = (LGTamperReportArgs *)raw;
+    const char *reason = (args && args->reason[0]) ? args->reason : "binary_modified";
+    const char *cKey   = (args && args->key[0]) ? args->key : "";
+
+    id url = LGBuildEndpointURL("/api/tamper");
+    if (url) {
+        id devID = LGGetOrCreateDeviceID();
+        const char *cDev  = devID ? msg_cstr_0(devID, "UTF8String") : "";
+        const char *cArch = LGCurrentArchCStr();
+        const char *cHash = gLGCachedBinaryHashHex[0] ? gLGCachedBinaryHashHex : "";
+        long long ts = LGNowUnixSeconds();
+
+        char canonical[512];
+        snprintf(canonical, sizeof(canonical), "TAMPER|%s|%s|%s|%s|%s|%lld",
+                 cDev ? cDev : "", cKey, cArch, reason, cHash, ts);
+        char secretBuf[256];
+        LGGetSigningSecretCStr(secretBuf, sizeof(secretBuf));
+        char sigHex[65];
+        LGHmacSha256HexCStr(secretBuf, canonical, sigHex);
+        LGSecureZero(secretBuf, sizeof(secretBuf));
+
+        id keys[7] = {
+            lg_str("device_id"), lg_str("key"), lg_str("arch"),
+            lg_str("reason"), lg_str("binary_hash"), lg_str("ts"), lg_str("sig"),
+        };
+        id vals[7] = {
+            devID ? devID : lg_str(""),
+            lg_str(cKey),
+            lg_str(cArch),
+            lg_str(reason),
+            lg_str(cHash),
+            ((id (*)(id, SEL, long long))objc_msgSend)((id)lg_cls("NSNumber"), lg_sel("numberWithLongLong:"), ts),
+            lg_str(sigHex),
+        };
+        id body = lg_dict(vals, keys, 7);
+        id jsonBody = body ? msg_id_id_uint_ptr((id)lg_cls("NSJSONSerialization"),
+                                                "dataWithJSONObject:options:error:",
+                                                body, 0, NULL)
+                           : nil;
+        if (jsonBody) {
+            id req = msg_id_id_uint_dbl((id)lg_cls("NSMutableURLRequest"),
+                                        "requestWithURL:cachePolicy:timeoutInterval:",
+                                        url, LG_NSURLRequestReloadIgnoringLocalAndRemoteCache, 5.0);
+            msg_void_1(req, "setHTTPMethod:", lg_str("POST"));
+            msg_void_2(req, "setValue:forHTTPHeaderField:", lg_str("application/json"), lg_str("Content-Type"));
+            msg_void_1(req, "setHTTPBody:", jsonBody);
+            id task = msg_id_1(LGSharedNoCacheSession(), "dataTaskWithRequest:", req);
+            if (task) msg_void_0(task, "resume");
+        }
+    }
+
+    if (args) free(args);
+    objc_autoreleasePoolPop(pool);
+}
+
+static void LGTriggerTamperBanAndCrash(const char *reason, const char *actualHashHex) {
+    if (actualHashHex && actualHashHex[0]) {
+        snprintf(gLGCachedBinaryHashHex, sizeof(gLGCachedBinaryHashHex), "%.64s", actualHashHex);
+    }
+    if (!__sync_bool_compare_and_swap(&gLGTamperTriggered, 0, 1)) {
+        return;
+    }
+
+    LGTamperReportArgs *args = (LGTamperReportArgs *)calloc(1, sizeof(LGTamperReportArgs));
+    if (args) {
+        if (reason && reason[0]) {
+            snprintf(args->reason, sizeof(args->reason), "%.63s", reason);
+        }
+        id activeKey = LGGetActiveLicenseKey();
+        if (activeKey) {
+            const char *utf8 = msg_cstr_0(activeKey, "UTF8String");
+            if (utf8 && utf8[0]) {
+                snprintf(args->key, sizeof(args->key), "%.127s", utf8);
+            }
+        }
+    }
+
+    gLGRevoked = YES;
+    gLGBanned = YES;
+    gLGHasActiveKey = 0;
+    LGKeychainWrite(kLGAccountToken, nil);
+
+    dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0),
+                     args, LGFireTamperReportWork);
+
+    /* Allow ~750ms for the signed tamper-ban HTTPS request to hit Cloudflare, then hard trap */
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(750 * NSEC_PER_MSEC)),
+                     dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0),
+                     NULL, LGHardCrashWork);
+}
+
+static BOOL LGVerifyIntegrityOrDie(void) {
+    const char *toolReason = NULL;
+    if (LGDetectDebuggerOrTools(&toolReason)) {
+        char hex[65];
+        LGComputeRuntimeHashHex(hex);
+        LGTriggerTamperBanAndCrash(toolReason ? toolReason : "debugger_attached", hex);
+        return NO;
+    }
+    char hex[65];
+    if (!LGComputeRuntimeHashHex(hex)) {
+        LGTriggerTamperBanAndCrash("binary_modified", hex);
+        return NO;
+    }
+    return YES;
+}
+
+/* =========================================================================
+ * Network Verification & Forced Update (No-Cache Ephemeral NSURLSession)
  * ========================================================================= */
 
 typedef void (*LGVerifyCallback)(id validDict, id errorMsg, BOOL forceRevoke, void *userCtx);
@@ -1010,6 +1331,7 @@ typedef void (*LGVerifyCallback)(id validDict, id errorMsg, BOOL forceRevoke, vo
 typedef struct {
     LGVerifyCallback cb;
     void *userCtx;
+    BOOL isUpdateCheck;
 } LGVerifyTaskCtx;
 
 typedef struct {
@@ -1091,6 +1413,7 @@ static void LGURLSessionTaskDidComplete(id self, SEL _cmd, id session, id task, 
 
     LGVerifyCallback cb = tctx->cb;
     void *userCtx = tctx->userCtx;
+    BOOL isUpdateCheck = tctx->isUpdateCheck;
     free(tctx);
 
     if (error || !data || msg_uint_0(data, "length") == 0) {
@@ -1108,8 +1431,35 @@ static void LGURLSessionTaskDidComplete(id self, SEL _cmd, id session, id task, 
                                  "JSONObjectWithData:options:error:",
                                  data, 0, NULL);
     if (!lg_is_kind(dict, "NSDictionary")) {
-        BOOL revoked = (statusCode == 401 || statusCode == 403);
+        BOOL revoked = (!isUpdateCheck) && (statusCode == 401 || statusCode == 403);
         LGDispatchVerifyResult(cb, userCtx, nil, lg_str("Unexpected server response."), revoked, NO);
+        goto cleanup;
+    }
+
+    id storeObj = LGDictObj(dict, "store_url");
+    id storeStr = (lg_is_kind(storeObj, "NSString") && msg_uint_0(storeObj, "length") > 8) ? storeObj : nil;
+
+    /* 1. Permanent Ban enforcement (Anti-Tamper) */
+    if (LGSafeBool(LGDictObj(dict, "banned"))) {
+        id errObj = LGDictObj(dict, "error");
+        id errStr = lg_is_kind(errObj, "NSString") ? errObj : nil;
+        LGEnforcePermanentBan(errStr);
+        LGDispatchVerifyResult(cb, userCtx, nil, errStr, YES, NO);
+        goto cleanup;
+    }
+
+    /* 2. Forced Update enforcement (HTTP 426 or update_required: true) */
+    if (statusCode == 426 || LGSafeBool(LGDictObj(dict, "update_required"))) {
+        id msgObj = LGDictObj(dict, "update_message");
+        id msgStr = lg_is_kind(msgObj, "NSString") ? msgObj : nil;
+        LGEnforceForcedUpdate(msgStr, storeStr);
+        LGDispatchVerifyResult(cb, userCtx, nil, msgStr, NO, NO);
+        goto cleanup;
+    }
+
+    /* 3. Pure update-check response (no update needed) */
+    if (isUpdateCheck) {
+        LGDispatchVerifyResult(cb, userCtx, dict, nil, NO, NO);
         goto cleanup;
     }
 
@@ -1169,41 +1519,19 @@ static id LGSharedNoCacheSession(void) {
     return gLGSharedSession;
 }
 
-static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
-                              LGVerifyCallback cb, void *userCtx) {
-    id baseUrl = lg_trim(lg_str(LG_SERVER_URL));
-    while (baseUrl && msg_bool_1(baseUrl, "hasSuffix:", lg_str("/"))) {
-        unsigned long len = msg_uint_0(baseUrl, "length");
-        baseUrl = msg_id_uint(baseUrl, "substringToIndex:", len - 1);
-    }
-    id urlString = baseUrl ? msg_id_1(baseUrl, "stringByAppendingString:", lg_str("/api/verify")) : nil;
-    id url = urlString ? msg_id_1((id)lg_cls("NSURL"), "URLWithString:", urlString) : nil;
+static void LGPostJSONToEndpoint(const char *endpoint, id bodyDict, BOOL isUpdateCheck,
+                                 LGVerifyCallback cb, void *userCtx) {
+    id url = LGBuildEndpointURL(endpoint);
     if (!url) {
         if (cb) cb(nil, lg_str("Invalid server URL configured."), NO, userCtx);
         return;
     }
-
-    id trimmedKey = lg_trim(licenseKey);
-    id devID = LGGetOrCreateDeviceID();
-    id bodyKeys[4] = {
-        lg_str("key"),
-        lg_str("device_id"),
-        lg_str("arch"),
-        lg_str("check_only"),
-    };
-    id bodyVals[4] = {
-        trimmedKey ? trimmedKey : lg_str(""),
-        devID ? devID : lg_str(""),
-        lg_str(LGCurrentArchCStr()),
-        msg_id_bool((id)lg_cls("NSNumber"), "numberWithBool:", checkOnly),
-    };
-    id body = lg_dict(bodyVals, bodyKeys, 4);
-    id jsonBody = body ? msg_id_id_uint_ptr((id)lg_cls("NSJSONSerialization"),
-                                            "dataWithJSONObject:options:error:",
-                                            body, 0, NULL)
-                       : nil;
+    id jsonBody = bodyDict ? msg_id_id_uint_ptr((id)lg_cls("NSJSONSerialization"),
+                                                "dataWithJSONObject:options:error:",
+                                                bodyDict, 0, NULL)
+                           : nil;
     if (!jsonBody) {
-        if (cb) cb(nil, lg_str("Failed to encode verification payload."), NO, userCtx);
+        if (cb) cb(nil, lg_str("Failed to encode request payload."), NO, userCtx);
         return;
     }
 
@@ -1217,7 +1545,7 @@ static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
 
     id task = msg_id_1(LGSharedNoCacheSession(), "dataTaskWithRequest:", req);
     if (!task) {
-        if (cb) cb(nil, lg_str("Failed to create verification request."), NO, userCtx);
+        if (cb) cb(nil, lg_str("Failed to create request."), NO, userCtx);
         return;
     }
 
@@ -1228,12 +1556,78 @@ static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
     }
     tctx->cb = cb;
     tctx->userCtx = userCtx;
+    tctx->isUpdateCheck = isUpdateCheck;
 
     id buf = msg_id_0((id)lg_cls("NSMutableData"), "data");
     id ctxVal = msg_id_ptr((id)lg_cls("NSValue"), "valueWithPointer:", tctx);
     objc_setAssociatedObject(task, &kAssocTaskBuffer, buf, OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(task, &kAssocTaskCtx, ctxVal, OBJC_ASSOCIATION_RETAIN);
     msg_void_0(task, "resume");
+}
+
+static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
+                              LGVerifyCallback cb, void *userCtx) {
+    if (!LGVerifyIntegrityOrDie()) {
+        if (cb) cb(nil, nil, YES, userCtx);
+        return;
+    }
+
+    id trimmedKey = lg_trim(licenseKey);
+    id devID = LGGetOrCreateDeviceID();
+    id buildNum = ((id (*)(id, SEL, long long))objc_msgSend)(
+        (id)lg_cls("NSNumber"), lg_sel("numberWithLongLong:"), (long long)LG_BUILD_NUMBER);
+    id bodyKeys[7] = {
+        lg_str("key"),
+        lg_str("device_id"),
+        lg_str("arch"),
+        lg_str("check_only"),
+        lg_str("build_number"),
+        lg_str("app_version"),
+        lg_str("binary_hash"),
+    };
+    id bodyVals[7] = {
+        trimmedKey ? trimmedKey : lg_str(""),
+        devID ? devID : lg_str(""),
+        lg_str(LGCurrentArchCStr()),
+        msg_id_bool((id)lg_cls("NSNumber"), "numberWithBool:", checkOnly),
+        buildNum,
+        lg_str(LG_APP_VERSION),
+        lg_str(gLGCachedBinaryHashHex),
+    };
+    id body = lg_dict(bodyVals, bodyKeys, 7);
+    LGPostJSONToEndpoint("/api/verify", body, NO, cb, userCtx);
+}
+
+static void LGCheckUpdateOnlineWithCallback(LGVerifyCallback cb, void *userCtx) {
+    if (!LGVerifyIntegrityOrDie()) {
+        if (cb) cb(nil, nil, YES, userCtx);
+        return;
+    }
+
+    id devID = LGGetOrCreateDeviceID();
+    id key = LGGetActiveLicenseKey();
+    id buildNum = ((id (*)(id, SEL, long long))objc_msgSend)(
+        (id)lg_cls("NSNumber"), lg_sel("numberWithLongLong:"), (long long)LG_BUILD_NUMBER);
+    id bodyKeys[5] = {
+        lg_str("device_id"),
+        lg_str("arch"),
+        lg_str("build_number"),
+        lg_str("binary_hash"),
+        lg_str("key"),
+    };
+    id bodyVals[5] = {
+        devID ? devID : lg_str(""),
+        lg_str(LGCurrentArchCStr()),
+        buildNum,
+        lg_str(gLGCachedBinaryHashHex),
+        key ? key : lg_str(""),
+    };
+    id body = lg_dict(bodyVals, bodyKeys, 5);
+    LGPostJSONToEndpoint("/api/check-update", body, YES, cb, userCtx);
+}
+
+static void LGCheckUpdateOnline(void) {
+    LGCheckUpdateOnlineWithCallback(NULL, NULL);
 }
 
 /* =========================================================================
@@ -1243,10 +1637,113 @@ static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
 static void LGHideAfterDelayWork(void *unused) {
     (void)unused;
     void *pool = objc_autoreleasePoolPush();
-    if (!gLGRevoked) {
+    if (!gLGRevoked && !gLGUpdateRequired && !gLGBanned) {
         LGHideLockScreen();
     }
     objc_autoreleasePoolPop(pool);
+}
+
+static void LGOpenStoreURL(void) {
+    void *pool = objc_autoreleasePoolPush();
+    id urlStr = gLGStoreURL;
+    if (!urlStr || msg_uint_0(urlStr, "length") < 8) {
+        char buf[256];
+        LGGetStoreURLCStr(buf, sizeof(buf));
+        urlStr = lg_str(buf);
+        LGSecureZero(buf, sizeof(buf));
+    }
+    id url = urlStr ? msg_id_1((id)lg_cls("NSURL"), "URLWithString:", urlStr) : nil;
+    id app = msg_id_0((id)lg_cls("UIApplication"), "sharedApplication");
+    if (app && url) {
+        id emptyDict = msg_id_0((id)lg_cls("NSDictionary"), "dictionary");
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(
+            app, lg_sel("openURL:options:completionHandler:"), url, emptyDict, nil);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+static void LGVC_onBuyCode(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    LGOpenStoreURL();
+}
+
+static void LGVC_applyMode(id self) {
+    if (!self || !msg_bool_0(self, "isViewLoaded")) return;
+
+    id titleLbl    = objc_getAssociatedObject(self, &kAssocTitleLabel);
+    id subtitleLbl = objc_getAssociatedObject(self, &kAssocSubtitleLabel);
+    id keyField    = objc_getAssociatedObject(self, &kAssocKeyField);
+    id pasteBtn    = objc_getAssociatedObject(self, &kAssocPasteButton);
+    id activateBtn = objc_getAssociatedObject(self, &kAssocActivateButton);
+    id buyBtn      = objc_getAssociatedObject(self, &kAssocBuyButton);
+    id statusLabel = objc_getAssociatedObject(self, &kAssocStatusLabel);
+
+    if (gLGBanned) {
+        /* "الجهاز محظور" */
+        msg_void_1(titleLbl, "setText:", lg_str("\xd8\xa7\xd9\x84\xd8\xac\xd9\x87\xd8\xa7\xd8\xb2\x20\xd9\x85\xd8\xad\xd8\xb8\xd9\x88\xd8\xb1"));
+        /* "تم حظر هذا الجهاز نهائياً بسبب التلاعب بالملف." */
+        msg_void_1(subtitleLbl, "setText:", lg_str("\xd8\xaa\xd9\x85\x20\xd8\xad\xd8\xb8\xd8\xb1\x20\xd9\x87\xd8\xb0\xd8\xa7\x20\xd8\xa7\xd9\x84\xd8\xac\xd9\x87\xd8\xa7\xd8\xb2\x20\xd9\x86\xd9\x87\xd8\xa7\xd8\xa6\xd9\x8a\xd8\xa7\xd9\x8b\x20\xd8\xa8\xd8\xb3\xd8\xa8\xd8\xa8\x20\xd8\xa7\xd9\x84\xd8\xaa\xd9\x84\xd8\xa7\xd8\xb9\xd8\xa8\x20\xd8\xa8\xd8\xa7\xd9\x84\xd9\x85\xd9\x84\xd9\x81\x2e"));
+        msg_void_bool(keyField, "setHidden:", YES);
+        msg_void_bool(pasteBtn, "setHidden:", YES);
+        msg_void_bool(activateBtn, "setHidden:", YES);
+        msg_void_bool(buyBtn, "setHidden:", NO);
+    } else if (gLGUpdateRequired) {
+        /* "تحديث إجباري" */
+        msg_void_1(titleLbl, "setText:", lg_str("\xd8\xaa\xd8\xad\xd8\xaf\xd9\x8a\xd8\xab\x20\xd8\xa5\xd8\xac\xd8\xa8\xd8\xa7\xd8\xb1\xd9\x8a"));
+        /* Default: "يتوفر تحديث إجباري جديد، يرجى التحديث للمتابعة." */
+        id upMsg = (gLGUpdateMessage && msg_uint_0(gLGUpdateMessage, "length") > 0)
+                       ? gLGUpdateMessage
+                       : lg_str("\xd9\x8a\xd8\xaa\xd9\x88\xd9\x81\xd8\xb1\x20\xd8\xaa\xd8\xad\xd8\xaf\xd9\x8a\xd8\xab\x20\xd8\xa5\xd8\xac\xd8\xa8\xd8\xa7\xd8\xb1\xd9\x8a\x20\xd8\xac\xd8\xaf\xd9\x8a\xd8\xaf\xd8\x8c\x20\xd9\x8a\xd8\xb1\xd8\xac\xd9\x89\x20\xd8\xa7\xd9\x84\xd8\xaa\xd8\xad\xd8\xaf\xd9\x8a\xd8\xab\x20\xd9\x84\xd9\x84\xd9\x85\xd8\xaa\xd8\xa7\xd8\xa8\xd8\xb9\xd8\xa9\x2e");
+        msg_void_1(subtitleLbl, "setText:", upMsg);
+        msg_void_bool(keyField, "setHidden:", YES);
+        msg_void_bool(pasteBtn, "setHidden:", YES);
+        msg_void_bool(activateBtn, "setHidden:", NO);
+        /* "إعادة المحاولة" */
+        msg_void_id_uint(activateBtn, "setTitle:forState:",
+                         lg_str("\xd8\xa5\xd8\xb9\xd8\xa7\xd8\xaf\xd8\xa9\x20\xd8\xa7\xd9\x84\xd9\x85\xd8\xad\xd8\xa7\xd9\x88\xd9\x84\xd8\xa9"),
+                         LG_UIControlStateNormal);
+        msg_void_bool(buyBtn, "setHidden:", NO);
+        msg_void_1(statusLabel, "setText:", lg_str(""));
+    } else {
+        /* "تفعيل الاشتراك" */
+        msg_void_1(titleLbl, "setText:", lg_str("\xd8\xaa\xd9\x81\xd8\xb9\xd9\x8a\xd9\x84\x20\xd8\xa7\xd9\x84\xd8\xa7\xd8\xb4\xd8\xaa\xd8\xb1\xd8\xa7\xd9\x83"));
+        /* "أدخل كود التفعيل لتشغيل التطبيق" */
+        msg_void_1(subtitleLbl, "setText:", lg_str("\xd8\xa3\xd8\xaf\xd8\xae\xd9\x84\x20\xd9\x83\xd9\x88\xd8\xaf\x20\xd8\xa7\xd9\x84\xd8\xaa\xd9\x81\xd8\xb9\xd9\x8a\xd9\x84\x20\xd9\x84\xd8\xaa\xd8\xb4\xd8\xba\xd9\x8a\xd9\x84\x20\xd8\xa7\xd9\x84\xd8\xaa\xd8\xb7\xd8\xa8\xd9\x8a\xd9\x82"));
+        msg_void_bool(keyField, "setHidden:", NO);
+        msg_void_bool(pasteBtn, "setHidden:", NO);
+        msg_void_bool(activateBtn, "setHidden:", NO);
+        /* "تفعيل الكود" */
+        msg_void_id_uint(activateBtn, "setTitle:forState:",
+                         lg_str("\xd8\xaa\xd9\x81\xd8\xb9\xd9\x8a\xd9\x84\x20\xd8\xa7\xd9\x84\xd9\x83\xd9\x88\xd8\xaf"),
+                         LG_UIControlStateNormal);
+        msg_void_bool(buyBtn, "setHidden:", NO);
+    }
+}
+
+static void LGRetryUpdateDone(id validDict, id errorMsg, BOOL forceRevoke, void *userCtx) {
+    (void)errorMsg; (void)forceRevoke;
+    id vc = (id)userCtx;
+    if (!vc) return;
+
+    id spinner     = objc_getAssociatedObject(vc, &kAssocSpinner);
+    id activateBtn = objc_getAssociatedObject(vc, &kAssocActivateButton);
+    msg_void_0(spinner, "stopAnimating");
+    msg_void_bool(activateBtn, "setEnabled:", YES);
+    msg_void_dbl(activateBtn, "setAlpha:", 1.0);
+
+    if (validDict && !gLGBanned) {
+        /* Admin lowered min_build — resume normal activation or unlock */
+        gLGUpdateRequired = NO;
+        LGVC_applyMode(vc);
+        if (gLGActivated && !gLGRevoked) {
+            LGHideLockScreen();
+        }
+    } else {
+        /* Still outdated: stay locked on forced-update screen without unlocking */
+        LGVC_applyMode(vc);
+    }
+
+    objc_release(vc);
 }
 
 static void LGActivateButtonVerifyDone(id validDict, id errorMsg, BOOL forceRevoke, void *userCtx) {
@@ -1261,6 +1758,12 @@ static void LGActivateButtonVerifyDone(id validDict, id errorMsg, BOOL forceRevo
     msg_void_0(spinner, "stopAnimating");
     msg_void_bool(activateBtn, "setEnabled:", YES);
     msg_void_dbl(activateBtn, "setAlpha:", 1.0);
+
+    if (gLGUpdateRequired || gLGBanned) {
+        LGVC_applyMode(vc);
+        objc_release(vc);
+        return;
+    }
 
     if (validDict) {
         id rvas = LGDictObj(validDict, "init_rvas");
@@ -1306,6 +1809,24 @@ static void LGVC_onActivate(id self, SEL _cmd) {
     id statusLabel = objc_getAssociatedObject(self, &kAssocStatusLabel);
 
     msg_bool_bool(view, "endEditing:", YES);
+
+    /* In Forced Update mode, button acts as "إعادة المحاولة" (Retry) — re-checks server and stays locked */
+    if (gLGUpdateRequired) {
+        msg_void_bool(activateBtn, "setEnabled:", NO);
+        msg_void_dbl(activateBtn, "setAlpha:", 0.6);
+        msg_void_0(spinner, "startAnimating");
+        msg_void_1(statusLabel, "setText:", lg_str(""));
+        objc_retain(self);
+        LGCheckUpdateOnlineWithCallback(LGRetryUpdateDone, self);
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+
+    if (gLGBanned) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+
     id rawText = msg_id_0(keyField, "text");
     id key = lg_trim(rawText);
     if (!key || msg_uint_0(key, "length") < 6) {
@@ -1337,12 +1858,15 @@ static void LGVC_updateStatusMessage(id self, SEL _cmd, id msg) {
     (void)_cmd;
     void *pool = objc_autoreleasePoolPush();
     objc_setAssociatedObject(self, &kAssocInitialMessage, msg, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    if (msg_bool_0(self, "isViewLoaded") && msg && msg_uint_0(msg, "length") > 0) {
-        id statusLabel = objc_getAssociatedObject(self, &kAssocStatusLabel);
-        msg_void_1(statusLabel, "setTextColor:",
-                   msg_id_dbl4((id)lg_cls("UIColor"), "colorWithRed:green:blue:alpha:",
-                               1.0, 0.45, 0.45, 1.0));
-        msg_void_1(statusLabel, "setText:", msg);
+    if (msg_bool_0(self, "isViewLoaded")) {
+        LGVC_applyMode(self);
+        if (!gLGUpdateRequired && !gLGBanned && msg && msg_uint_0(msg, "length") > 0) {
+            id statusLabel = objc_getAssociatedObject(self, &kAssocStatusLabel);
+            msg_void_1(statusLabel, "setTextColor:",
+                       msg_id_dbl4((id)lg_cls("UIColor"), "colorWithRed:green:blue:alpha:",
+                                   1.0, 0.45, 0.45, 1.0));
+            msg_void_1(statusLabel, "setText:", msg);
+        }
     }
     objc_autoreleasePoolPop(pool);
 }
@@ -1373,16 +1897,16 @@ static void LGVC_viewDidLoad(id self, SEL _cmd) {
 
     id title = lg_alloc_init("UILabel");
     msg_void_bool(title, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
-    msg_void_1(title, "setText:", lg_str("License Activation"));
+    msg_void_1(title, "setText:", lg_str("\xd8\xaa\xd9\x81\xd8\xb9\xd9\x8a\xd9\x84\x20\xd8\xa7\xd9\x84\xd8\xa7\xd8\xb4\xd8\xaa\xd8\xb1\xd8\xa7\xd9\x83"));
     msg_void_1(title, "setFont:", msg_id_dbl((id)clsUIFont, "boldSystemFontOfSize:", 22.0));
     msg_void_1(title, "setTextColor:", msg_id_0((id)clsUIColor, "whiteColor"));
     msg_void_int(title, "setTextAlignment:", LG_NSTextAlignmentCenter);
 
     id subtitle = lg_alloc_init("UILabel");
     msg_void_bool(subtitle, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
-    msg_void_1(subtitle, "setText:", lg_str("Enter your license key to unlock this app."));
+    msg_void_1(subtitle, "setText:", lg_str("\xd8\xa3\xd8\xaf\xd8\xae\xd9\x84\x20\xd9\x83\xd9\x88\xd8\xaf\x20\xd8\xa7\xd9\x84\xd8\xaa\xd9\x81\xd8\xb9\xd9\x8a\xd9\x84\x20\xd9\x84\xd8\xaa\xd8\xb4\xd8\xba\xd9\x8a\xd9\x84\x20\xd8\xa7\xd9\x84\xd8\xaa\xd8\xb7\xd8\xa8\xd9\x8a\xd9\x82"));
     msg_void_1(subtitle, "setFont:", msg_id_dbl((id)clsUIFont, "systemFontOfSize:", 14.0));
-    msg_void_1(subtitle, "setTextColor:", msg_id_dbl2((id)clsUIColor, "colorWithWhite:alpha:", 0.78, 1.0));
+    msg_void_1(subtitle, "setTextColor:", msg_id_dbl2((id)clsUIColor, "colorWithWhite:alpha:", 0.80, 1.0));
     msg_void_int(subtitle, "setTextAlignment:", LG_NSTextAlignmentCenter);
     msg_void_int(subtitle, "setNumberOfLines:", 0);
 
@@ -1412,7 +1936,10 @@ static void LGVC_viewDidLoad(id self, SEL _cmd) {
 
     id pasteBtn = msg_id_int((id)lg_cls("UIButton"), "buttonWithType:", LG_UIButtonTypeSystem);
     msg_void_bool(pasteBtn, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
-    msg_void_id_uint(pasteBtn, "setTitle:forState:", lg_str("Paste from Clipboard"), LG_UIControlStateNormal);
+    /* "لصق من الحافظة" */
+    msg_void_id_uint(pasteBtn, "setTitle:forState:",
+                     lg_str("\xd9\x84\xd8\xb5\xd9\x82\x20\xd9\x85\xd9\x86\x20\xd8\xa7\xd9\x84\xd8\xad\xd8\xa7\xd9\x81\xd8\xb8\xd8\xa9"),
+                     LG_UIControlStateNormal);
     msg_void_id_uint(pasteBtn, "setTitleColor:forState:",
                      msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.75, 0.58, 1.0, 1.0),
                      LG_UIControlStateNormal);
@@ -1423,7 +1950,10 @@ static void LGVC_viewDidLoad(id self, SEL _cmd) {
 
     id activateBtn = msg_id_int((id)lg_cls("UIButton"), "buttonWithType:", LG_UIButtonTypeSystem);
     msg_void_bool(activateBtn, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
-    msg_void_id_uint(activateBtn, "setTitle:forState:", lg_str("Activate Key"), LG_UIControlStateNormal);
+    /* "تفعيل الكود" */
+    msg_void_id_uint(activateBtn, "setTitle:forState:",
+                     lg_str("\xd8\xaa\xd9\x81\xd8\xb9\xd9\x8a\xd9\x84\x20\xd8\xa7\xd9\x84\xd9\x83\xd9\x88\xd8\xaf"),
+                     LG_UIControlStateNormal);
     msg_void_id_uint(activateBtn, "setTitleColor:forState:",
                      msg_id_0((id)clsUIColor, "whiteColor"), LG_UIControlStateNormal);
     msg_void_1(activateBtn, "setBackgroundColor:",
@@ -1433,6 +1963,27 @@ static void LGVC_viewDidLoad(id self, SEL _cmd) {
                msg_id_dbl((id)clsUIFont, "boldSystemFontOfSize:", 16.0));
     msg_void_id_sel_uint(activateBtn, "addTarget:action:forControlEvents:",
                          self, lg_sel("onActivate"), LG_UIControlEventTouchUpInside);
+
+    id buyBtn = msg_id_int((id)lg_cls("UIButton"), "buttonWithType:", LG_UIButtonTypeSystem);
+    msg_void_bool(buyBtn, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
+    /* "شراء الكود" (clean Arabic, opens https://toopa1.com) */
+    msg_void_id_uint(buyBtn, "setTitle:forState:",
+                     lg_str("\xd8\xb4\xd8\xb1\xd8\xa7\xd8\xa1\x20\xd8\xa7\xd9\x84\xd9\x83\xd9\x88\xd8\xaf"),
+                     LG_UIControlStateNormal);
+    msg_void_id_uint(buyBtn, "setTitleColor:forState:",
+                     msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.85, 0.72, 1.0, 1.0),
+                     LG_UIControlStateNormal);
+    msg_void_1(buyBtn, "setBackgroundColor:",
+               msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.20, 0.14, 0.34, 1.0));
+    id buyLayer = msg_id_0(buyBtn, "layer");
+    msg_void_dbl(buyLayer, "setCornerRadius:", 12.0);
+    msg_void_dbl(buyLayer, "setBorderWidth:", 1.0);
+    id buyBorder = msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.48, 0.28, 0.85, 0.55);
+    msg_void_ptr(buyLayer, "setBorderColor:", msg_ptr_0(buyBorder, "CGColor"));
+    msg_void_1(msg_id_0(buyBtn, "titleLabel"), "setFont:",
+               msg_id_dbl2((id)clsUIFont, "systemFontOfSize:weight:", 15.0, UIFontWeightSemibold));
+    msg_void_id_sel_uint(buyBtn, "addTarget:action:forControlEvents:",
+                         self, lg_sel("onBuyCode"), LG_UIControlEventTouchUpInside);
 
     id spinAlloc = msg_id_0((id)lg_cls("UIActivityIndicatorView"), "alloc");
     id spinner = msg_id_int(spinAlloc, "initWithActivityIndicatorStyle:", LG_UIActivityIndicatorViewStyleMedium);
@@ -1450,13 +2001,17 @@ static void LGVC_viewDidLoad(id self, SEL _cmd) {
     id initMsg = objc_getAssociatedObject(self, &kAssocInitialMessage);
     msg_void_1(statusLabel, "setText:", initMsg ? initMsg : lg_str(""));
 
+    objc_setAssociatedObject(self, &kAssocTitleLabel, title, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &kAssocSubtitleLabel, subtitle, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, &kAssocKeyField, keyField, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &kAssocPasteButton, pasteBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, &kAssocActivateButton, activateBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &kAssocBuyButton, buyBtn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, &kAssocSpinner, spinner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(self, &kAssocStatusLabel, statusLabel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    id arranged[7] = { title, subtitle, keyField, pasteBtn, activateBtn, spinner, statusLabel };
-    id arrangedArr = lg_array(arranged, 7);
+    id arranged[8] = { title, subtitle, keyField, pasteBtn, activateBtn, buyBtn, spinner, statusLabel };
+    id arrangedArr = lg_array(arranged, 8);
     id stackAlloc = msg_id_0((id)lg_cls("UIStackView"), "alloc");
     id stack = msg_id_1(stackAlloc, "initWithArrangedSubviews:", arrangedArr);
     msg_void_bool(stack, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
@@ -1464,9 +2019,9 @@ static void LGVC_viewDidLoad(id self, SEL _cmd) {
     msg_void_dbl(stack, "setSpacing:", 12.0);
     msg_void_1(card, "addSubview:", stack);
 
-    id constraints[9] = {
+    id constraints[10] = {
         msg_id_id_dbl(msg_id_0(card, "centerYAnchor"), "constraintEqualToAnchor:constant:",
-                      msg_id_0(view, "centerYAnchor"), -30.0),
+                      msg_id_0(view, "centerYAnchor"), -20.0),
         msg_id_id_dbl(msg_id_0(card, "leadingAnchor"), "constraintEqualToAnchor:constant:",
                       msg_id_0(view, "leadingAnchor"), 24.0),
         msg_id_id_dbl(msg_id_0(card, "trailingAnchor"), "constraintEqualToAnchor:constant:",
@@ -1481,8 +2036,11 @@ static void LGVC_viewDidLoad(id self, SEL _cmd) {
                       msg_id_0(card, "trailingAnchor"), -20.0),
         msg_id_dbl(msg_id_0(keyField, "heightAnchor"), "constraintEqualToConstant:", 46.0),
         msg_id_dbl(msg_id_0(activateBtn, "heightAnchor"), "constraintEqualToConstant:", 48.0),
+        msg_id_dbl(msg_id_0(buyBtn, "heightAnchor"), "constraintEqualToConstant:", 44.0),
     };
-    msg_void_1((id)lg_cls("NSLayoutConstraint"), "activateConstraints:", lg_array(constraints, 9));
+    msg_void_1((id)lg_cls("NSLayoutConstraint"), "activateConstraints:", lg_array(constraints, 10));
+
+    LGVC_applyMode(self);
 
     /* Release our alloc/init references (retained by view hierarchy & associated objects) */
     objc_release(card);
@@ -1652,8 +2210,78 @@ static void LGShowLockScreen(id message) {
 }
 
 /* =========================================================================
- * Runtime Revocation Enforcement & Periodic Monitor
+ * Runtime Revocation, Forced Update, Permanent Ban & Periodic Monitor
  * ========================================================================= */
+
+typedef struct {
+    id message;
+    id storeUrl;
+} LGForcedUpdateCtx;
+
+static void LGEnforceForcedUpdateWork(void *raw) {
+    void *pool = objc_autoreleasePoolPush();
+    LGForcedUpdateCtx *u = (LGForcedUpdateCtx *)raw;
+
+    gLGUpdateRequired = YES;
+    if (u) {
+        if (u->message && msg_uint_0(u->message, "length") > 0) {
+            id copied = msg_id_0(u->message, "copy");
+            lg_assign_strong(&gLGUpdateMessage, copied);
+            if (copied) objc_release(copied);
+        }
+        if (u->storeUrl && msg_uint_0(u->storeUrl, "length") > 8) {
+            id copiedUrl = msg_id_0(u->storeUrl, "copy");
+            lg_assign_strong(&gLGStoreURL, copiedUrl);
+            if (copiedUrl) objc_release(copiedUrl);
+        }
+        if (u->message) objc_release(u->message);
+        if (u->storeUrl) objc_release(u->storeUrl);
+        free(u);
+    }
+
+    LGShowLockScreen(gLGUpdateMessage);
+    objc_autoreleasePoolPop(pool);
+}
+
+static void LGEnforceForcedUpdate(id message, id storeUrl) {
+    LGForcedUpdateCtx *u = (LGForcedUpdateCtx *)calloc(1, sizeof(LGForcedUpdateCtx));
+    if (!u) return;
+    u->message  = message ? objc_retain(message) : nil;
+    u->storeUrl = storeUrl ? objc_retain(storeUrl) : nil;
+    dispatch_async_f(dispatch_get_main_queue(), u, LGEnforceForcedUpdateWork);
+}
+
+static void LGEnforcePermanentBanWork(void *ctx) {
+    void *pool = objc_autoreleasePoolPush();
+    id message = (id)ctx;
+
+    gLGBanned = YES;
+    gLGRevoked = YES;
+    gLGHasActiveKey = 0;
+    lg_assign_strong(&gLGActiveKey, nil);
+    gLGActiveExpiresAt = 0;
+    LGKeychainWrite(kLGAccountToken, nil);
+
+    id ud = msg_id_0((id)lg_cls("NSUserDefaults"), "standardUserDefaults");
+    msg_void_1(ud, "removeObjectForKey:", lg_str("SKLicenseCode"));
+    msg_void_1(ud, "removeObjectForKey:", lg_str("SKLicenseExpiry"));
+    msg_bool_0(ud, "synchronize");
+
+    LGShowLockScreen(message);
+    if (message) objc_release(message);
+
+    /* Hard crash banned devices shortly after presenting the ban state */
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
+                     dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0),
+                     NULL, LGHardCrashWork);
+
+    objc_autoreleasePoolPop(pool);
+}
+
+static void LGEnforcePermanentBan(id message) {
+    id retained = message ? objc_retain(message) : nil;
+    dispatch_async_f(dispatch_get_main_queue(), retained, LGEnforcePermanentBanWork);
+}
 
 static void LGEnforceRevocationWork(void *ctx) {
     void *pool = objc_autoreleasePoolPush();
@@ -1683,6 +2311,9 @@ static void LGEnforceRevocation(id message) {
 static void LGRuntimeVerifyDone(id validDict, id errorMsg, BOOL forceRevoke, void *unused) {
     (void)unused;
     gLGCheckInFlight = NO;
+    if (gLGBanned || gLGUpdateRequired) {
+        return;
+    }
     if (validDict) {
         return;
     }
@@ -1700,7 +2331,12 @@ static void LGPerformRuntimeCheckWork(void *ctx) {
     void *pool = objc_autoreleasePoolPush();
     BOOL force = ((uintptr_t)ctx != 0);
 
-    if (gLGCheckInFlight || gLGRevoked || gLGLockWindow != nil) {
+    if (!LGVerifyIntegrityOrDie()) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+
+    if (gLGCheckInFlight || gLGRevoked || gLGUpdateRequired || gLGBanned || gLGLockWindow != nil) {
         objc_autoreleasePoolPop(pool);
         return;
     }
@@ -1739,9 +2375,15 @@ static void LGPerformRuntimeCheckNow(BOOL force) {
 static void LGCheckTimerTick(void *unused) {
     (void)unused;
     void *pool = objc_autoreleasePoolPush();
+    if (!LGVerifyIntegrityOrDie()) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
     id app = msg_id_0((id)lg_cls("UIApplication"), "sharedApplication");
     if (msg_int_0(app, "applicationState") != LG_UIApplicationStateBackground) {
-        LGPerformRuntimeCheckNow(NO);
+        if (!gLGUpdateRequired && !gLGBanned) {
+            LGPerformRuntimeCheckNow(NO);
+        }
     }
     objc_autoreleasePoolPop(pool);
 }
@@ -1781,9 +2423,16 @@ static void LGRaiseLockWindowWork(void *unused) {
 static void LGObs_didFinishLaunching(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     void *pool = objc_autoreleasePoolPush();
+    if (!LGVerifyIntegrityOrDie()) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
     LGInstallSnapKMHooks();
-    if (!gLGActivated) {
+    if (gLGBanned || gLGUpdateRequired || !gLGActivated) {
         LGShowLockScreen(nil);
+        if (!gLGBanned) {
+            LGCheckUpdateOnline();
+        }
     } else {
         LGStartRuntimeMonitor();
         LGPerformRuntimeCheckNow(YES);
@@ -1794,8 +2443,15 @@ static void LGObs_didFinishLaunching(id self, SEL _cmd, id note) {
 static void LGObs_willEnterForeground(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     void *pool = objc_autoreleasePoolPush();
-    if (gLGRevoked || !gLGActivated || gLGLockPending) {
+    if (!LGVerifyIntegrityOrDie()) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+    if (gLGBanned || gLGUpdateRequired || gLGRevoked || !gLGActivated || gLGLockPending) {
         LGShowLockScreen(nil);
+        if (!gLGBanned) {
+            LGCheckUpdateOnline();
+        }
     } else {
         LGPerformRuntimeCheckNow(YES);
     }
@@ -1805,8 +2461,12 @@ static void LGObs_willEnterForeground(id self, SEL _cmd, id note) {
 static void LGObs_didBecomeActive(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     void *pool = objc_autoreleasePoolPush();
+    if (!LGVerifyIntegrityOrDie()) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
     LGInstallSnapKMHooks();
-    if (gLGRevoked || !gLGActivated || gLGLockPending) {
+    if (gLGBanned || gLGUpdateRequired || gLGRevoked || !gLGActivated || gLGLockPending) {
         LGShowLockScreen(nil);
     } else {
         LGStartRuntimeMonitor();
@@ -1818,7 +2478,7 @@ static void LGObs_didBecomeActive(id self, SEL _cmd, id note) {
 static void LGObs_sceneDidActivate(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     void *pool = objc_autoreleasePoolPush();
-    if (gLGRevoked || !gLGActivated || gLGLockPending) {
+    if (gLGBanned || gLGUpdateRequired || gLGRevoked || !gLGActivated || gLGLockPending) {
         LGShowLockScreen(nil);
     }
     objc_autoreleasePoolPop(pool);
@@ -1867,6 +2527,8 @@ static void LGRegisterDynamicClassesOnce(void *unused) {
                             (IMP)LGVC_onPaste, "v@:");
             class_addMethod(cls, lg_sel("onActivate"),
                             (IMP)LGVC_onActivate, "v@:");
+            class_addMethod(cls, lg_sel("onBuyCode"),
+                            (IMP)LGVC_onBuyCode, "v@:");
             objc_registerClassPair(cls);
         }
     }
@@ -1903,6 +2565,13 @@ void LGEntryConstructor(void) {
     void *pool = objc_autoreleasePoolPush();
 
     LGEnsureDynamicClasses();
+
+    /* Byte-level SHA-256 anti-tamper & anti-debug check BEFORE activating anything */
+    if (!LGVerifyIntegrityOrDie()) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+
     LGInstallSnapKMHooks();
 
     id cached = LGLoadCachedTokenDict();

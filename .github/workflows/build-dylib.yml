@@ -17,6 +17,16 @@ on:
           - both
           - macos-latest
           - macos-15-intel
+      build_number:
+        description: "Numeric build version for forced-update checks (increment on each release)"
+        required: false
+        default: "1"
+        type: string
+      app_version:
+        description: "Display version string (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+        type: string
 
 permissions:
   contents: read
@@ -58,7 +68,7 @@ jobs:
             exit 1
           fi
           chmod +x tweak/build_macos.sh scripts/macho_merger.py
-          ./tweak/build_macos.sh "${{ inputs.server_url }}" "$SIGNING_SECRET"
+          ./tweak/build_macos.sh "${{ inputs.server_url }}" "$SIGNING_SECRET" "${{ inputs.build_number || '1' }}" "${{ inputs.app_version || '1.0.0' }}"
 
       - name: Upload Single-Binary SnapKM.framework.zip (Ready for ESign)
         if: steps.check.outputs.skip != 'true'

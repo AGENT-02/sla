@@ -13,6 +13,7 @@ Zero third-party dependencies (Python 3 standard library only).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -1046,6 +1047,41 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
             # mov w0, #1; ret (valid on both arm64 and arm64e since lr is never spilled)
             struct.pack_into("<II", host_text.data, fn_in_seg, 0x52800020, 0xD65F03C0)
             print(f"  [merge] Patched _SKGuardHostAllowed @ {hex(guard_vm)} -> mov w0, #1; ret (any Bundle ID allowed)")
+
+    # 5c. Seal byte-level SHA-256 integrity digest over immutable RX code & branding
+    #     regions: host __TEXT[0x1800:] || __LG_TEXT[0:].
+    #     Because ESign only mutates Mach-O header (<0x1800) and __LINKEDIT, every byte
+    #     in these regions is 100% bit-exact after re-signing AND in memory at runtime.
+    lg_text_seg = next((s for s in relocated_payload_segs if s.segname == "__LG_TEXT"), None)
+    lg_data_seg = next((s for s in relocated_payload_segs if s.segname == "__LG_DATA"), None)
+    if lg_text_seg is not None and lg_data_seg is not None:
+        seal_magic = b"LGSEAL10"
+        seal_off = lg_data_seg.data.find(seal_magic)
+        if seal_off != -1:
+            text_start = 0x1800
+            if text_start >= len(host_text.data):
+                raise ValueError("Host __TEXT smaller than 0x1800")
+            text_len = len(host_text.data) - text_start
+            lg_text_rva = lg_text_seg.vmaddr
+            lg_text_len = len(lg_text_seg.data)
+            digest = hashlib.sha256(
+                bytes(host_text.data[text_start:]) + bytes(lg_text_seg.data)
+            ).digest()
+            xor_mask = os.urandom(32)
+            masked = bytes(digest[i] ^ xor_mask[i] for i in range(32))
+            seal_blob = (
+                seal_magic
+                + struct.pack("<IIII", text_start, text_len, lg_text_rva, lg_text_len)
+                + xor_mask
+                + masked
+            )
+            if seal_off + len(seal_blob) > len(lg_data_seg.data):
+                raise ValueError("LGSEAL10 struct truncated in __LG_DATA")
+            lg_data_seg.data[seal_off : seal_off + len(seal_blob)] = seal_blob
+            print(
+                f"  [merge] Sealed byte-level SHA-256 ({host.arch_name}): {digest.hex()} "
+                f"(hostText={hex(text_start)}+{hex(text_len)}, lgText={hex(lg_text_rva)}+{hex(lg_text_len)})"
+            )
 
     # 6. Rebuild __LINKEDIT cleanly (ALWAYS the final segment!)
     last_seg = relocated_payload_segs[-1]

@@ -11,8 +11,11 @@
 
 set -euo pipefail
 
-SERVER_URL="${1:?Usage: $0 <SERVER_URL> <SIGNING_SECRET>}"
-SIGNING_SECRET="${2:?Usage: $0 <SERVER_URL> <SIGNING_SECRET>}"
+SERVER_URL="${1:?Usage: $0 <SERVER_URL> <SIGNING_SECRET> [BUILD_NUMBER] [APP_VERSION]}"
+SIGNING_SECRET="${2:?Usage: $0 <SERVER_URL> <SIGNING_SECRET> [BUILD_NUMBER] [APP_VERSION]}"
+BUILD_NUMBER="${3:-1}"
+APP_VERSION="${4:-1.0.0}"
+STORE_URL="${5:-https://toopa1.com}"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -25,6 +28,39 @@ MERGER="$ROOT_DIR/scripts/macho_merger.py"
 rm -rf "$BUILD_DIR" "$DIST_DIR"
 mkdir -p "$BUILD_DIR" "$DIST_DIR/SnapKM.framework"
 
+# Generate XOR-masked secret arrays so SERVER_URL / SIGNING_SECRET / STORE_URL
+# never appear as plaintext strings inside the compiled Mach-O binary.
+python3 - "$BUILD_DIR/lg_secrets_gen.h" "$SERVER_URL" "$SIGNING_SECRET" "$STORE_URL" "$BUILD_NUMBER" "$APP_VERSION" <<'PYEOF'
+import os, sys
+
+out_path, server_url, signing_secret, store_url, build_num, app_ver = sys.argv[1:7]
+
+def emit_obf(name: str, text: str) -> str:
+    raw = text.encode("utf-8")
+    n = len(raw)
+    mask = os.urandom(max(n, 1))
+    enc = [raw[i] ^ mask[i] for i in range(n)]
+    enc_s = ", ".join(f"0x{b:02x}" for b in enc) if n else "0x00"
+    msk_s = ", ".join(f"0x{b:02x}" for b in mask[:max(n, 1)])
+    return (
+        f"static const unsigned int {name}_LEN = {n}u;\n"
+        f"static const unsigned char {name}_MASK[{max(n,1)}] = {{ {msk_s} }};\n"
+        f"static const unsigned char {name}_DATA[{max(n,1)}] = {{ {enc_s} }};\n"
+    )
+
+content = (
+    "/* Auto-generated build-time XOR-obfuscated configuration */\n"
+    "#pragma once\n"
+    f"#define LG_BUILD_NUMBER {int(build_num)}\n"
+    f"#define LG_APP_VERSION \"{app_ver}\"\n\n"
+    + emit_obf("kLGObfServerURL", server_url) + "\n"
+    + emit_obf("kLGObfSigningSecret", signing_secret) + "\n"
+    + emit_obf("kLGObfStoreURL", store_url)
+)
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write(content)
+PYEOF
+
 echo "=== [1/6] Detecting SnapKM binary format ==="
 file "$HOST_BIN"
 BINARY_INFO="$(python3 "$MERGER" detect "$HOST_BIN")"
@@ -34,6 +70,8 @@ IS_STATIC="$(echo "$BINARY_INFO" | python3 -c "import json,sys; print('1' if jso
 COMMON_C_FLAGS=(
   -x c
   -std=c11
+  -I"$BUILD_DIR"
+  -DLG_USE_OBFUSCATED_SECRETS=1
   -isysroot "$SDK_PATH"
   -miphoneos-version-min=16.0
   -O2
@@ -44,8 +82,6 @@ COMMON_C_FLAGS=(
   -Wall
   -Wextra
   -Werror=implicit-function-declaration
-  "-DLG_SERVER_URL=\"$SERVER_URL\""
-  "-DLG_SIGNING_SECRET=\"$SIGNING_SECRET\""
 )
 
 if [ "$IS_STATIC" = "1" ]; then
@@ -139,13 +175,20 @@ codesign --force --sign - --timestamp=none "$FINAL_BIN"
 codesign --verify --verbose=4 --strict "$FINAL_BIN"
 codesign -dvv "$FINAL_BIN" 2>&1
 
-echo "--- Verifying SnapKM embedded branding & logo blob (0x1800..0x4000) is bit-exact after codesign ---"
-python3 - "$HOST_BIN" "$FINAL_BIN" <<'PYEOF'
-import struct, sys
+echo "--- Verifying branding (0x1800..0x4000), LGSEAL10 SHA-256 & secret obfuscation after codesign ---"
+python3 - "$HOST_BIN" "$FINAL_BIN" "$SERVER_URL" "$SIGNING_SECRET" <<'PYEOF'
+import hashlib, struct, sys
 from pathlib import Path
 
 orig = Path(sys.argv[1]).read_bytes()
 merged = Path(sys.argv[2]).read_bytes()
+server_url = sys.argv[3].encode("utf-8")
+signing_secret = sys.argv[4].encode("utf-8")
+
+assert server_url not in merged, "SECURITY FAIL: plaintext SERVER_URL found in final binary!"
+if len(signing_secret) >= 8:
+    assert signing_secret not in merged, "SECURITY FAIL: plaintext SIGNING_SECRET found in final binary!"
+print("  [OK] Zero plaintext SERVER_URL / SIGNING_SECRET in final binary!")
 
 def get_slices(buf):
     _, nfat = struct.unpack(">II", buf[:8])
@@ -156,6 +199,19 @@ def get_slices(buf):
         out[arch] = buf[off:off+sz]
     return out
 
+def parse_segs(m):
+    _, _, _, _, ncmds, szcmds, _, _ = struct.unpack("<IIIIIIII", m[:32])
+    pos = 32
+    segs = {}
+    for _ in range(ncmds):
+        cmd, csz = struct.unpack("<II", m[pos:pos+8])
+        if cmd == 0x19:
+            name = m[pos+8:pos+24].split(b"\0", 1)[0].decode()
+            vm, vs, fo, fs = struct.unpack("<QQQQ", m[pos+24:pos+56])
+            segs[name] = (vm, vs, fo, fs)
+        pos += csz
+    return szcmds, segs
+
 oslices = get_slices(orig)
 mslices = get_slices(merged)
 for arch in ("arm64", "arm64e"):
@@ -164,8 +220,25 @@ for arch in ("arm64", "arm64e"):
     assert o[0x1800:0x4000] == m[0x1800:0x4000], f"{arch}: embedded branding blob 0x1800..0x4000 modified!"
     assert b"Snap Toopa" in m[0x1800:0x1840], f"{arch}: 'Snap Toopa' missing at 0x1800!"
     assert m[0x2000:0x2004] == b"\xff\xd8\xff\xe0", f"{arch}: JPEG logo missing at 0x2000!"
-    _, _, _, _, _, szcmds, _, _ = struct.unpack("<IIIIIIII", m[:32])
+    szcmds, segs = parse_segs(m)
     print(f"  [OK] {arch}: post-codesign header_end={hex(32+szcmds)} < 0x1800; branding & JPEG logo 100% bit-exact!")
+
+    # Verify LGSEAL10 post-codesign (simulates ESign re-signing!)
+    _, _, t_fo, t_fs = segs["__TEXT"]
+    lg_vm, _, lg_fo, lg_fs = segs["__LG_TEXT"]
+    _, _, d_fo, d_fs = segs["__LG_DATA"]
+    lg_data = m[d_fo:d_fo+d_fs]
+    soff = lg_data.find(b"LGSEAL10")
+    assert soff != -1, f"{arch}: LGSEAL10 marker missing in __LG_DATA!"
+    t_start, t_len, rva_lg, len_lg = struct.unpack("<IIII", lg_data[soff+8:soff+24])
+    xmask = lg_data[soff+24:soff+56]
+    mhash = lg_data[soff+56:soff+88]
+    expected = bytes(mhash[i] ^ xmask[i] for i in range(32))
+    assert t_start == 0x1800 and t_len == t_fs - 0x1800
+    assert rva_lg == lg_vm and len_lg == lg_fs
+    actual = hashlib.sha256(m[t_fo+t_start:t_fo+t_start+t_len] + m[lg_fo:lg_fo+lg_fs]).digest()
+    assert actual == expected, f"{arch}: LGSEAL10 SHA-256 mismatch after codesign!"
+    print(f"  [OK] {arch}: post-codesign LGSEAL10 SHA-256 verified = {actual.hex()}")
 PYEOF
 
 (cd "$DIST_DIR" && zip -qr SnapKM.framework.zip SnapKM.framework)
