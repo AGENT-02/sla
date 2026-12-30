@@ -266,11 +266,17 @@ static inline id lg_alloc_init(const char *className) {
 }
 
 static inline id lg_array(const id *objs, unsigned long count) {
+    for (unsigned long i = 0; i < count; i++) {
+        if (!objs[i]) return nil;
+    }
     return ((id (*)(id, SEL, const id *, unsigned long))objc_msgSend)(
         (id)lg_cls("NSArray"), lg_sel("arrayWithObjects:count:"), objs, count);
 }
 
 static inline id lg_dict(const id *vals, const id *keys, unsigned long count) {
+    for (unsigned long i = 0; i < count; i++) {
+        if (!vals[i] || !keys[i]) return nil;
+    }
     return ((id (*)(id, SEL, const id *, const id *, unsigned long))objc_msgSend)(
         (id)lg_cls("NSDictionary"), lg_sel("dictionaryWithObjects:forKeys:count:"), vals, keys, count);
 }
@@ -300,6 +306,7 @@ static inline id lg_trim(id nsstr) {
 static BOOL gLGActivated = NO;
 static BOOL gLGRevoked = NO;
 static BOOL gLGCheckInFlight = NO;
+static volatile int gLGHasActiveKey = 0;
 static id gLGActiveKey = nil;
 static long long gLGActiveExpiresAt = 0;
 static long long gLGLastOnlineOK = 0;
@@ -370,6 +377,7 @@ static id LGKeychainRead(const char *accountCStr) {
         (id)kSecMatchLimitOne,
     };
     id query = lg_dict(vals, keys, 5);
+    if (!query) return nil;
     CFTypeRef result = NULL;
     OSStatus status = SecItemCopyMatching((CFDictionaryRef)query, &result);
     if (status != errSecSuccess || !result) {
@@ -395,8 +403,10 @@ static void LGKeychainWrite(const char *accountCStr, id value) {
         lg_str(accountCStr),
     };
     id baseQuery = lg_dict(baseVals, baseKeys, 3);
-    SecItemDelete((CFDictionaryRef)baseQuery);
-    if (!value) return;
+    if (baseQuery) {
+        SecItemDelete((CFDictionaryRef)baseQuery);
+    }
+    if (!value || !lg_is_kind(value, "NSString")) return;
 
     id data = msg_id_uint(value, "dataUsingEncoding:", LG_NSUTF8StringEncoding);
     if (!data) return;
@@ -416,7 +426,9 @@ static void LGKeychainWrite(const char *accountCStr, id value) {
         data,
     };
     id addQuery = lg_dict(addVals, addKeys, 5);
-    SecItemAdd((CFDictionaryRef)addQuery, NULL);
+    if (addQuery) {
+        SecItemAdd((CFDictionaryRef)addQuery, NULL);
+    }
 }
 
 static id LGGetOrCreateDeviceID(void) {
@@ -565,6 +577,7 @@ static void LGApplyValidatedTokenState(id dict) {
         id trimmed = lg_trim(keyObj);
         if (trimmed && msg_uint_0(trimmed, "length") > 0) {
             lg_assign_strong(&gLGActiveKey, trimmed);
+            gLGHasActiveKey = 1;
         }
     }
     gLGActiveExpiresAt = LGSafeLongLong(LGDictObj(dict, "expires_at"));
@@ -700,7 +713,7 @@ static long long LGSwizzledBrandingExpiresAt(id self, SEL _cmd) {
     if (orig > 0) {
         return orig;
     }
-    if (gLGActivated && gLGActiveKey && msg_uint_0(gLGActiveKey, "length") > 0) {
+    if (gLGActivated && gLGHasActiveKey) {
         return 4102444800LL; /* 2100-01-01 UTC */
     }
     return 0;
@@ -970,8 +983,8 @@ static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
         unsigned long len = msg_uint_0(baseUrl, "length");
         baseUrl = msg_id_uint(baseUrl, "substringToIndex:", len - 1);
     }
-    id urlString = msg_id_1(baseUrl, "stringByAppendingString:", lg_str("/api/verify"));
-    id url = msg_id_1((id)lg_cls("NSURL"), "URLWithString:", urlString);
+    id urlString = baseUrl ? msg_id_1(baseUrl, "stringByAppendingString:", lg_str("/api/verify")) : nil;
+    id url = urlString ? msg_id_1((id)lg_cls("NSURL"), "URLWithString:", urlString) : nil;
     if (!url) {
         if (cb) cb(nil, lg_str("Invalid server URL configured."), NO, userCtx);
         return;
@@ -992,9 +1005,14 @@ static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
         msg_id_bool((id)lg_cls("NSNumber"), "numberWithBool:", checkOnly),
     };
     id body = lg_dict(bodyVals, bodyKeys, 4);
-    id jsonBody = msg_id_id_uint_ptr((id)lg_cls("NSJSONSerialization"),
-                                     "dataWithJSONObject:options:error:",
-                                     body, 0, NULL);
+    id jsonBody = body ? msg_id_id_uint_ptr((id)lg_cls("NSJSONSerialization"),
+                                            "dataWithJSONObject:options:error:",
+                                            body, 0, NULL)
+                       : nil;
+    if (!jsonBody) {
+        if (cb) cb(nil, lg_str("Failed to encode verification payload."), NO, userCtx);
+        return;
+    }
 
     id req = msg_id_id_uint_dbl((id)lg_cls("NSMutableURLRequest"),
                                 "requestWithURL:cachePolicy:timeoutInterval:",
@@ -1020,8 +1038,8 @@ static void LGVerifyKeyOnline(id licenseKey, BOOL checkOnly,
 
     id buf = msg_id_0((id)lg_cls("NSMutableData"), "data");
     id ctxVal = msg_id_ptr((id)lg_cls("NSValue"), "valueWithPointer:", tctx);
-    objc_setAssociatedObject(task, &kAssocTaskBuffer, buf, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(task, &kAssocTaskCtx, ctxVal, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(task, &kAssocTaskBuffer, buf, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(task, &kAssocTaskCtx, ctxVal, OBJC_ASSOCIATION_RETAIN);
     msg_void_0(task, "resume");
 }
 
@@ -1449,6 +1467,7 @@ static void LGEnforceRevocationWork(void *ctx) {
     id message = (id)ctx;
 
     gLGRevoked = YES;
+    gLGHasActiveKey = 0;
     lg_assign_strong(&gLGActiveKey, nil);
     gLGActiveExpiresAt = 0;
     LGKeychainWrite(kLGAccountToken, nil);
@@ -1583,7 +1602,7 @@ static void LGObs_willEnterForeground(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     void *pool = objc_autoreleasePoolPush();
     if (gLGRevoked || !gLGActivated || gLGLockPending) {
-        LGShowLockScreen(gLGPendingLockMessage);
+        LGShowLockScreen(nil);
     } else {
         LGPerformRuntimeCheckNow(YES);
     }
@@ -1595,7 +1614,7 @@ static void LGObs_didBecomeActive(id self, SEL _cmd, id note) {
     void *pool = objc_autoreleasePoolPush();
     LGInstallSnapKMHooks();
     if (gLGRevoked || !gLGActivated || gLGLockPending) {
-        LGShowLockScreen(gLGPendingLockMessage);
+        LGShowLockScreen(nil);
     } else {
         LGStartRuntimeMonitor();
         LGPerformRuntimeCheckNow(NO);
@@ -1607,7 +1626,7 @@ static void LGObs_sceneDidActivate(id self, SEL _cmd, id note) {
     (void)self; (void)_cmd; (void)note;
     void *pool = objc_autoreleasePoolPush();
     if (gLGRevoked || !gLGActivated || gLGLockPending) {
-        LGShowLockScreen(gLGPendingLockMessage);
+        LGShowLockScreen(nil);
     }
     objc_autoreleasePoolPop(pool);
 }
