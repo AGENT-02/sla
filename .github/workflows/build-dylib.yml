@@ -8,6 +8,19 @@ on:
         required: true
         default: "https://snapkm-license-server.snapkm.workers.dev"
         type: string
+      runner:
+        description: "macOS runner mode (both races macos-latest vs macos-15-intel)"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - macos-latest
+          - macos-15-intel
+
+permissions:
+  contents: read
+  actions: write
 
 jobs:
   build-single-binary-framework:
@@ -16,14 +29,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner:
-          - macos-latest
-          - macos-15-intel
+        runner: ${{ fromJSON(inputs.runner == 'macos-latest' && '["macos-latest"]' || (inputs.runner == 'macos-15-intel' && '["macos-15-intel"]' || '["macos-latest","macos-15-intel"]')) }}
     steps:
+      - name: Skip if sibling runner already uploaded artifact
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          COUNT=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '.total_count' 2>/dev/null || echo 0)
+          if [ "$COUNT" -gt 0 ]; then
+            echo "Sibling runner already succeeded and uploaded artifact — skipping this slower runner!"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
 
       - name: Build & Merge LicenseGate into Single-Binary SnapKM.framework
+        if: steps.check.outputs.skip != 'true'
         env:
           SIGNING_SECRET: ${{ secrets.SIGNING_SECRET }}
         run: |
@@ -35,8 +61,20 @@ jobs:
           ./tweak/build_macos.sh "${{ inputs.server_url }}" "$SIGNING_SECRET"
 
       - name: Upload Single-Binary SnapKM.framework.zip (Ready for ESign)
+        if: steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: SnapKM-Licensed-Framework-${{ matrix.runner }}
           path: dist/SnapKM.framework.zip
           retention-days: 30
+
+      - name: Cancel slower sibling runs for same commit
+        if: success() && steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OTHER_IDS=$(gh run list -R "${{ github.repository }}" --workflow build-dylib.yml --commit "${{ github.sha }}" --json databaseId,status --jq ".[] | select(.databaseId != ${{ github.run_id }} and (.status == \"queued\" or .status == \"in_progress\")) | .databaseId" 2>/dev/null || true)
+          for rid in $OTHER_IDS; do
+            echo "Cancelling slower sibling run $rid (this runner finished first!)"
+            gh run cancel "$rid" -R "${{ github.repository }}" || true
+          done
