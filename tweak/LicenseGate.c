@@ -851,7 +851,9 @@ static void LGURLSessionDidReceiveData(id self, SEL _cmd, id session, id dataTas
     if (dataTask && data) {
         id buf = objc_getAssociatedObject(dataTask, &kAssocTaskBuffer);
         if (buf) {
+            objc_retain(buf);
             msg_void_1(buf, "appendData:", data);
+            objc_release(buf);
         }
     }
     objc_autoreleasePoolPop(pool);
@@ -861,17 +863,24 @@ static void LGURLSessionTaskDidComplete(id self, SEL _cmd, id session, id task, 
     (void)self; (void)_cmd; (void)session;
     void *pool = objc_autoreleasePoolPush();
 
+    /* Retain associated objects BEFORE detaching them from task (non-ARC pure C). */
     id ctxVal = task ? objc_getAssociatedObject(task, &kAssocTaskCtx) : nil;
     id data   = task ? objc_getAssociatedObject(task, &kAssocTaskBuffer) : nil;
+    if (ctxVal) objc_retain(ctxVal);
+    if (data) objc_retain(data);
+
     if (task) {
         objc_setAssociatedObject(task, &kAssocTaskCtx, nil, OBJC_ASSOCIATION_ASSIGN);
         objc_setAssociatedObject(task, &kAssocTaskBuffer, nil, OBJC_ASSOCIATION_ASSIGN);
     }
 
     LGVerifyTaskCtx *tctx = ctxVal ? (LGVerifyTaskCtx *)msg_ptr_0(ctxVal, "pointerValue") : NULL;
+    if (ctxVal) {
+        objc_release(ctxVal);
+        ctxVal = nil;
+    }
     if (!tctx) {
-        objc_autoreleasePoolPop(pool);
-        return;
+        goto cleanup;
     }
 
     LGVerifyCallback cb = tctx->cb;
@@ -881,8 +890,7 @@ static void LGURLSessionTaskDidComplete(id self, SEL _cmd, id session, id task, 
     if (error || !data || msg_uint_0(data, "length") == 0) {
         LGDispatchVerifyResult(cb, userCtx, nil,
                                lg_str("Network error. Check your internet connection."), NO, NO);
-        objc_autoreleasePoolPop(pool);
-        return;
+        goto cleanup;
     }
 
     id response = msg_id_0(task, "response");
@@ -896,8 +904,7 @@ static void LGURLSessionTaskDidComplete(id self, SEL _cmd, id session, id task, 
     if (!lg_is_kind(dict, "NSDictionary")) {
         BOOL revoked = (statusCode == 401 || statusCode == 403);
         LGDispatchVerifyResult(cb, userCtx, nil, lg_str("Unexpected server response."), revoked, NO);
-        objc_autoreleasePoolPop(pool);
-        return;
+        goto cleanup;
     }
 
     id rvas = LGValidateSignedPayload(dict);
@@ -926,6 +933,8 @@ static void LGURLSessionTaskDidComplete(id self, SEL _cmd, id session, id task, 
         LGDispatchVerifyResult(cb, userCtx, nil, err, revoked, NO);
     }
 
+cleanup:
+    if (data) objc_release(data);
     objc_autoreleasePoolPop(pool);
 }
 
