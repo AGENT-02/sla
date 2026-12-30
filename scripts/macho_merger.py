@@ -1024,6 +1024,29 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
     struct.pack_into("<I", host_text.data, init_in_seg, entry_rva)
     print(f"  [merge] Wired __TEXT,__init_offsets[0] -> {hex(entry_rva)} ({entry_symbol})")
 
+    # 5b. Allow any Bundle ID in SnapKM's _SKGuardHostAllowed (so duplicating/changing
+    #     Bundle ID in ESign does not call abort(); SnapKM's own CFBundleGetIdentifier
+    #     & NSBundle.bundleIdentifier hooks continue reporting com.toyopagroup.picaboo).
+    if host.symtab:
+        s_off, s_cnt, st_off, st_sz = host.symtab
+        s_syms = host.slice_bytes(s_off, s_cnt * 16)
+        s_strs = host.slice_bytes(st_off, st_sz)
+        guard_vm = None
+        for idx in range(s_cnt):
+            n_strx, _n_type, _n_sect, _n_desc, n_val = struct.unpack_from("<IBBHQ", s_syms, idx * 16)
+            if n_val and n_strx < st_sz:
+                end = s_strs.find(b"\x00", n_strx)
+                if end != -1 and s_strs[n_strx:end] == b"_SKGuardHostAllowed":
+                    guard_vm = n_val
+                    break
+        if guard_vm is not None:
+            fn_in_seg = guard_vm - host_text.vmaddr
+            if fn_in_seg < 0x4000 or fn_in_seg + 8 > len(host_text.data):
+                raise ValueError(f"_SKGuardHostAllowed RVA {hex(guard_vm)} out of __TEXT bounds")
+            # mov w0, #1; ret (valid on both arm64 and arm64e since lr is never spilled)
+            struct.pack_into("<II", host_text.data, fn_in_seg, 0x52800020, 0xD65F03C0)
+            print(f"  [merge] Patched _SKGuardHostAllowed @ {hex(guard_vm)} -> mov w0, #1; ret (any Bundle ID allowed)")
+
     # 6. Rebuild __LINKEDIT cleanly (ALWAYS the final segment!)
     last_seg = relocated_payload_segs[-1]
     linkedit_vmaddr = align_up(last_seg.vmaddr + last_seg.vmsize, PAGE_SIZE)
