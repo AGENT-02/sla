@@ -139,6 +139,35 @@ codesign --force --sign - --timestamp=none "$FINAL_BIN"
 codesign --verify --verbose=4 --strict "$FINAL_BIN"
 codesign -dvv "$FINAL_BIN" 2>&1
 
+echo "--- Verifying SnapKM embedded branding & logo blob (0x1800..0x4000) is bit-exact after codesign ---"
+python3 - "$HOST_BIN" "$FINAL_BIN" <<'PYEOF'
+import struct, sys
+from pathlib import Path
+
+orig = Path(sys.argv[1]).read_bytes()
+merged = Path(sys.argv[2]).read_bytes()
+
+def get_slices(buf):
+    _, nfat = struct.unpack(">II", buf[:8])
+    out = {}
+    for i in range(nfat):
+        ct, cst, off, sz, _ = struct.unpack(">IIIII", buf[8+i*20:8+(i+1)*20])
+        arch = "arm64e" if (cst & 0xff) == 2 else "arm64"
+        out[arch] = buf[off:off+sz]
+    return out
+
+oslices = get_slices(orig)
+mslices = get_slices(merged)
+for arch in ("arm64", "arm64e"):
+    o = oslices[arch]
+    m = mslices[arch]
+    assert o[0x1800:0x4000] == m[0x1800:0x4000], f"{arch}: embedded branding blob 0x1800..0x4000 modified!"
+    assert b"Snap Toopa" in m[0x1800:0x1840], f"{arch}: 'Snap Toopa' missing at 0x1800!"
+    assert m[0x2000:0x2004] == b"\xff\xd8\xff\xe0", f"{arch}: JPEG logo missing at 0x2000!"
+    _, _, _, _, _, szcmds, _, _ = struct.unpack("<IIIIIIII", m[:32])
+    print(f"  [OK] {arch}: post-codesign header_end={hex(32+szcmds)} < 0x1800; branding & JPEG logo 100% bit-exact!")
+PYEOF
+
 (cd "$DIST_DIR" && zip -qr SnapKM.framework.zip SnapKM.framework)
 
 echo ""

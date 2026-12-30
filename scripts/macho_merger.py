@@ -208,6 +208,8 @@ class MachOSlice:
     dysymtab: Optional[Tuple[int, ...]] = None  # 18 uint32s
     cryptid: int = 0
     first_sect_off: int = 0
+    orig_header_end: int = 0
+    header_data_start: int = 0
 
     def slice_bytes(self, off: int, sz: int) -> bytes:
         if sz == 0:
@@ -234,6 +236,7 @@ def parse_macho_slice(raw: bytes) -> MachOSlice:
         reserved=reserved,
         raw=raw,
         first_sect_off=len(raw),
+        orig_header_end=32 + sizeofcmds,
     )
 
     pos = 32
@@ -322,6 +325,16 @@ def parse_macho_slice(raw: bytes) -> MachOSlice:
                 _, _, sl.cryptid = struct.unpack("<III", cmd_bytes[8:20])
 
         pos += cmdsize
+
+    # Detect any embedded non-zero data (e.g. SnapKM branding/logo at 0x1800..0x3FFF)
+    # stored in the Mach-O header padding between load commands and first section.
+    limit = min(sl.first_sect_off, len(raw))
+    first_nz = limit
+    for p_off in range(sl.orig_header_end, limit):
+        if raw[p_off] != 0:
+            first_nz = p_off
+            break
+    sl.header_data_start = first_nz
 
     return sl
 
@@ -964,31 +977,10 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
             )
         merged_seg_starts.append(p_starts)
 
-        # Update sections
-        new_sects: List[Section64] = []
-        for sect in ps.sections:
-            stype = sect.flags & 0xFF
-            new_off = 0 if (sect.offset == 0 or stype in (S_ZEROFILL, S_GB_ZEROFILL)) else (sect.offset - orig_seg_file) + new_file
-            new_r1 = sect.reserved1
-            if stype in (S_SYMBOL_STUBS, S_NON_LAZY_SYMBOL_POINTERS, S_LAZY_SYMBOL_POINTERS):
-                new_r1 = sect.reserved1 + host_nindirect
-            new_sects.append(
-                Section64(
-                    sectname=sect.sectname,
-                    segname=new_name,
-                    addr=sect.addr + delta_vm,
-                    size=sect.size,
-                    offset=new_off,
-                    align=sect.align,
-                    reloff=0,
-                    nreloc=0,
-                    flags=sect.flags,
-                    reserved1=new_r1,
-                    reserved2=sect.reserved2,
-                    reserved3=sect.reserved3,
-                )
-            )
-
+        # Emit compact LC_SEGMENT_64 (nsects=0, 72 bytes per segment) so all merged load
+        # commands + future LC_CODE_SIGNATURE fit comfortably before SnapKM's embedded
+        # branding/logo data in the Mach-O header padding (0x1800..0x3FFF).
+        # iOS dyld & codesign map segments solely via LC_SEGMENT_64 + LC_DYLD_CHAINED_FIXUPS.
         relocated_payload_segs.append(
             Segment64(
                 segname=new_name,
@@ -999,7 +991,7 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
                 maxprot=ps.maxprot,
                 initprot=ps.initprot,
                 flags=ps.flags,
-                sections=new_sects,
+                sections=[],
                 data=ps.data,
             )
         )
@@ -1060,52 +1052,19 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
     else:
         new_drs_off, new_drs_sz = (0, 0)
 
-    # Merge SYMTAB (append payload's undef symbols after host's undef symbols so host indices stay 100% intact)
+    # Preserve host SYMTAB & DYSYMTAB verbatim (payload segments have nsects=0, no indirect refs)
     if not host.symtab or not host.dysymtab:
         raise ValueError("Host missing LC_SYMTAB or LC_DYSYMTAB")
     h_symoff, h_nsyms, h_stroff, h_strsize = host.symtab
-    h_syms = bytearray(host.slice_bytes(h_symoff, h_nsyms * 16))
-    h_strs = bytearray(host.slice_bytes(h_stroff, h_strsize))
+    h_syms = host.slice_bytes(h_symoff, h_nsyms * 16)
+    h_strs = host.slice_bytes(h_stroff, h_strsize)
     h_dysym = list(host.dysymtab)
     h_ind_off, h_nind = h_dysym[12], h_dysym[13]
-    h_inds = bytearray(host.slice_bytes(h_ind_off, h_nind * 4))
+    h_inds = host.slice_bytes(h_ind_off, h_nind * 4)
 
-    if payload.symtab and payload.dysymtab:
-        p_symoff, p_nsyms, p_stroff, p_strsize = payload.symtab
-        p_syms_raw = payload.slice_bytes(p_symoff, p_nsyms * 16)
-        p_strs_raw = payload.slice_bytes(p_stroff, p_strsize)
-        p_iundef, p_nundef = payload.dysymtab[4], payload.dysymtab[5]
-        p_ind_off, p_nind = payload.dysymtab[12], payload.dysymtab[13]
-        p_inds_raw = payload.slice_bytes(p_ind_off, p_nind * 4)
-
-        str_base = len(h_strs)
-        h_strs.extend(p_strs_raw)
-
-        new_undef_base = h_nsyms
-        for i in range(p_iundef, p_iundef + p_nundef):
-            n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", p_syms_raw, i * 16)
-            old_lib = (n_desc >> 8) & 0xFF
-            new_lib = payload_ord_remap.get(old_lib, old_lib)
-            new_desc = (n_desc & 0x00FF) | ((new_lib & 0xFF) << 8)
-            h_syms.extend(struct.pack("<IBBHQ", n_strx + str_base, n_type, n_sect, new_desc, n_value))
-
-        h_nsyms += p_nundef
-        h_dysym[5] += p_nundef  # nundefsym
-
-        for i in range(p_nind):
-            idx = struct.unpack_from("<I", p_inds_raw, i * 4)[0]
-            if idx & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS):
-                mapped_idx = idx
-            elif p_iundef <= idx < p_iundef + p_nundef:
-                mapped_idx = new_undef_base + (idx - p_iundef)
-            else:
-                mapped_idx = INDIRECT_SYMBOL_LOCAL
-            h_inds.extend(struct.pack("<I", mapped_idx))
-        h_dysym[13] += p_nind  # nindirectsyms
-
-    new_sym_off, _ = append_le(bytes(h_syms), 8)
-    new_ind_off, _ = append_le(bytes(h_inds), 4)
-    new_str_off, new_str_sz = append_le(bytes(h_strs), 8)
+    new_sym_off, _ = append_le(h_syms, 8)
+    new_ind_off, _ = append_le(h_inds, 4)
+    new_str_off, new_str_sz = append_le(h_strs, 8)
     pad_bytes(linkedit_buf, 8)
 
     h_dysym[12] = new_ind_off
@@ -1156,10 +1115,17 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
         ncmds += 1
 
     header_end = 32 + len(lc_buf)
-    if header_end > host.first_sect_off:
+    safe_limit = host.header_data_start  # <= host.first_sect_off; protects embedded branding blob
+    # Reserve at least 32 bytes for codesign/ESign to append LC_CODE_SIGNATURE (16 bytes)
+    if header_end + 32 > safe_limit:
         raise ValueError(
-            f"Merged load commands ({header_end} bytes) exceed first section offset ({host.first_sect_off})"
+            f"Merged load commands ({hex(header_end)}) + codesig margin exceed safe header limit "
+            f"({hex(safe_limit)}; first_sect_off={hex(host.first_sect_off)})"
         )
+    print(
+        f"  [merge] Header end={hex(header_end)}, preserved embedded data starts at {hex(safe_limit)} "
+        f"({safe_limit - header_end} bytes free for LC_CODE_SIGNATURE)"
+    )
 
     new_hdr = struct.pack(
         "<IIIIIIII",
@@ -1174,7 +1140,8 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
     )
     host_text.data[0:32] = new_hdr
     host_text.data[32:header_end] = lc_buf
-    host_text.data[header_end : host.first_sect_off] = b"\x00" * (host.first_sect_off - header_end)
+    # Zero ONLY the unused gap strictly BEFORE safe_limit — NEVER touch embedded data at [safe_limit, first_sect_off)!
+    host_text.data[header_end:safe_limit] = b"\x00" * (safe_limit - header_end)
 
     # 8. Assemble final binary file
     total_size = new_linkedit_seg.fileoff + new_linkedit_seg.filesize
@@ -1183,7 +1150,10 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
         if seg.filesize > 0:
             out[seg.fileoff : seg.fileoff + seg.filesize] = seg.data[: seg.filesize]
 
-    # 9. Built-in structural self-verification
+    # 9. Built-in structural self-verification (including bit-exact preservation of embedded header blob)
+    if safe_limit < host.first_sect_off:
+        if bytes(out[safe_limit : host.first_sect_off]) != host.raw[safe_limit : host.first_sect_off]:
+            raise RuntimeError("Verification failed: embedded header branding/logo blob was modified!")
     verify_merged_slice(bytes(out), entry_rva)
     return bytes(out)
 
