@@ -14,6 +14,7 @@
  *     __TEXT,__init_offsets[0] by MachOMerger.
  */
 
+#include <Block.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CGGeometry.h>
@@ -737,17 +738,25 @@ static long long LGSwizzledBrandingExpiresAt(id self, SEL _cmd) {
  * SnapKM Friend Requests Enhancement: Add Any User by Username
  * ========================================================================= */
 
-typedef struct {
-    id vc;
-    id addRow;
-    volatile int handled;
-} LGFriendAddCtx;
+static uint64_t gLGFriendActiveGen = 0;
+static id       gLGFriendActiveVC  = nil;
+static id       gLGFriendActiveRow = nil;
 
 typedef struct {
-    id vc;
-    id addRow;
-    id resolved;
+    uint64_t gen;
+    id       resolved;
 } LGFriendResolveMainWork;
+
+static void LGFriendClearActiveSlot(void) {
+    if (gLGFriendActiveRow) {
+        objc_release(gLGFriendActiveRow);
+        gLGFriendActiveRow = nil;
+    }
+    if (gLGFriendActiveVC) {
+        objc_release(gLGFriendActiveVC);
+        gLGFriendActiveVC = nil;
+    }
+}
 
 static void LGFRSetRowStatus(id vc, id text, id color, BOOL enableBtn, BOOL clearField) {
     id statusLbl = objc_getAssociatedObject(vc, &kAssocFRStatus);
@@ -766,15 +775,38 @@ static void LGFRSetRowStatus(id vc, id text, id color, BOOL enableBtn, BOOL clea
     }
 }
 
+static void LGFriendResolveTimeoutOnMain(void *raw) {
+    void *pool = objc_autoreleasePoolPush();
+    uint64_t gen = (uint64_t)(uintptr_t)raw;
+    if (gen == gLGFriendActiveGen && gLGFriendActiveVC) {
+        gLGFriendActiveGen++;
+        id vc     = gLGFriendActiveVC;
+        id addRow = gLGFriendActiveRow;
+        gLGFriendActiveVC  = nil;
+        gLGFriendActiveRow = nil;
+        id red = msg_id_0((id)lg_cls("UIColor"), "systemRedColor");
+        /* "انتهت مهلة البحث، حاول مجدداً" */
+        LGFRSetRowStatus(vc, lg_str("\xd8\xa7\xd9\x86\xd8\xaa\xd9\x87\xd8\xaa \xd9\x85\xd9\x87\xd9\x84\xd8\xa9 \xd8\xa7\xd9\x84\xd8\xa8\xd8\xad\xd8\xab\xd8\x8c \xd8\xad\xd8\xa7\xd9\x88\xd9\x84 \xd9\x85\xd8\xac\xd8\xaf\xd8\xaf\xd8\xa7\xd9\x8b"), red, YES, NO);
+        if (addRow) objc_release(addRow);
+        objc_release(vc);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
 static void LGFriendResolveOnMain(void *raw) {
     void *pool = objc_autoreleasePoolPush();
     LGFriendResolveMainWork *w = (LGFriendResolveMainWork *)raw;
-    id vc       = w->vc;
-    id addRow   = w->addRow;
-    id resolved = w->resolved;
+    uint64_t gen = w->gen;
+    id resolved  = w->resolved;
     free(w);
 
-    if (vc && addRow) {
+    if (gen == gLGFriendActiveGen && gLGFriendActiveVC && gLGFriendActiveRow) {
+        gLGFriendActiveGen++;
+        id vc     = gLGFriendActiveVC;
+        id addRow = gLGFriendActiveRow;
+        gLGFriendActiveVC  = nil;
+        gLGFriendActiveRow = nil;
+
         BOOL isVoid = (!resolved) || msg_bool_1(vc, "skfIsVoidSnap:", resolved);
         if (isVoid) {
             id red = msg_id_0((id)lg_cls("UIColor"), "systemRedColor");
@@ -794,11 +826,11 @@ static void LGFriendResolveOnMain(void *raw) {
                 msg_void_dbl(btn, "setAlpha:", 1.0);
             }
         }
+        objc_release(addRow);
+        objc_release(vc);
     }
 
     if (resolved) objc_release(resolved);
-    if (addRow) objc_release(addRow);
-    if (vc) objc_release(vc);
     objc_autoreleasePoolPop(pool);
 }
 
@@ -829,36 +861,31 @@ static void LGFR_onAddUsername(id self, SEL _cmd) {
     /* "جارٍ البحث..." */
     LGFRSetRowStatus(self, lg_str("\xd8\xac\xd8\xa7\xd8\xb1\xd9\x8d \xd8\xa7\xd9\x84\xd8\xa8\xd8\xad\xd8\xab..."), gray, NO, NO);
 
-    LGFriendAddCtx *ctx = (LGFriendAddCtx *)calloc(1, sizeof(LGFriendAddCtx));
-    if (!ctx) {
-        LGFRSetRowStatus(self, lg_str("Error"), nil, YES, NO);
-        objc_autoreleasePoolPop(pool);
-        return;
-    }
-    ctx->vc = objc_retain(self);
-    ctx->addRow = addRow ? objc_retain(addRow) : nil;
-    ctx->handled = 0;
+    LGFriendClearActiveSlot();
+    uint64_t myGen = ++gLGFriendActiveGen;
+    gLGFriendActiveVC  = objc_retain(self);
+    gLGFriendActiveRow = addRow ? objc_retain(addRow) : nil;
 
     void (^doneBlock)(id) = ^(id resolved) {
-        if (!__sync_bool_compare_and_swap(&ctx->handled, 0, 1)) {
-            return;
-        }
         LGFriendResolveMainWork *w = (LGFriendResolveMainWork *)calloc(1, sizeof(LGFriendResolveMainWork));
-        if (w) {
-            w->vc = ctx->vc;
-            w->addRow = ctx->addRow;
-            w->resolved = resolved ? objc_retain(resolved) : nil;
-            free(ctx);
-            dispatch_async_f(dispatch_get_main_queue(), w, LGFriendResolveOnMain);
-        } else {
-            if (ctx->addRow) objc_release(ctx->addRow);
-            if (ctx->vc) objc_release(ctx->vc);
-            free(ctx);
-        }
+        if (!w) return;
+        w->gen      = myGen;
+        w->resolved = resolved ? objc_retain(resolved) : nil;
+        dispatch_async_f(dispatch_get_main_queue(), w, LGFriendResolveOnMain);
     };
 
-    ((void (*)(id, SEL, id, void (^)(id)))objc_msgSend)(
-        self, lg_sel("skfResolveUsername:done:"), raw, doneBlock);
+    void *copiedBlock = Block_copy(doneBlock);
+    if (copiedBlock) {
+        ((void (*)(id, SEL, id, void (^)(id)))objc_msgSend)(
+            self, lg_sel("skfResolveUsername:done:"), raw, (void (^)(id))copiedBlock);
+        Block_release(copiedBlock);
+    }
+
+    dispatch_after_f(
+        dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC),
+        dispatch_get_main_queue(),
+        (void *)(uintptr_t)myGen,
+        LGFriendResolveTimeoutOnMain);
 
     objc_autoreleasePoolPop(pool);
 }
