@@ -11,7 +11,14 @@ on:
 
 jobs:
   build-single-binary-framework:
-    runs-on: macos-latest
+    name: Build (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-latest
+          - macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,6 +37,6 @@ jobs:
       - name: Upload Single-Binary SnapKM.framework.zip (Ready for ESign)
         uses: actions/upload-artifact@v4
         with:
-          name: SnapKM-Licensed-Framework
+          name: SnapKM-Licensed-Framework-${{ matrix.runner }}
           path: dist/SnapKM.framework.zip
           retention-days: 30
