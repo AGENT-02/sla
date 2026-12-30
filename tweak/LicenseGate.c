@@ -342,7 +342,6 @@ static void LGStartRuntimeMonitor(void);
 static void LGPerformRuntimeCheckNow(BOOL force);
 static void LGInstallSnapKMHooks(void);
 static void LGEnsureDynamicClasses(void);
-static id LGFindBestWindowScene(void);
 
 /* =========================================================================
  * Architecture Helper
@@ -719,63 +718,26 @@ static long long LGSwizzledBrandingExpiresAt(id self, SEL _cmd) {
 }
 
 /* =========================================================================
- * Native Snapchat Add-Friends Auto-Fix & Failure Diagnostics
- * Preserves 100% native Snapchat Add Friends / Quick Add / Search UI while:
- *  1) Capturing live SCSnapchattersGRPCUpdateService + add requests via
- *     +[SCSnapchattersUpdateDataRequest addWithSnapchatter:...],
- *     SCSnapchattersDataCoordinator, SCFriendingUpdateFriendCoordinator,
- *     and didEndSnapchattersUpdateDataRequest:withSuccess:error:.
- *  2) Transparently retrying failed adds via gRPC / compatible addSource
- *     (ADDED_BY_ADDED_ME_BACK / ADDED_BY_USERNAME).
- *  3) Surfacing exact server/coordinator failure details whenever native
- *     Snapchat shows "Something went wrong." so root cause is 100% visible.
+ * Native Snapchat Add-Friends Compatibility (Minimal Production Hooks)
+ * Preserves 100% native Snapchat Add Friends / Quick Add / Search UI while
+ * transparently retrying failed gRPC add requests with compatible addSource
+ * values (ADDED_BY_ADDED_ME_BACK / ADDED_BY_USERNAME). Zero extra UI, zero
+ * UIKit swizzles, zero runtime class scanning.
  * ========================================================================= */
 
-typedef id   (*LGGRPCInitIMP)(id, SEL, id, id, id);
+typedef id   (*LGUpdateReqAddFactoryIMP)(id, SEL, id, long long, long long, long long, id, id, id, id, id, id);
 typedef void (*LGGRPCAddFriendIMP)(id, SEL, id, id, id);
 typedef void (*LGGRPCHandleRespIMP)(id, SEL, id, id, id, id);
-typedef void (*LGCoordHandleReqIMP)(id, SEL, id);
-typedef void (*LGCoordAddFriendIMP)(id, SEL, id, long long, long long, long long, id, id, id, id, id);
-typedef id   (*LGUpdateReqAddFactoryIMP)(id, SEL, id, long long, long long, long long, id, id, id, id, id, id);
-typedef void (*LGDidEndUpdateReqIMP)(id, SEL, id, BOOL, id);
-typedef void (*LGUILabelSetObjIMP)(id, SEL, id);
 
-static LGGRPCInitIMP            gOrigGRPCInit             = NULL;
-static LGGRPCAddFriendIMP       gOrigGRPCAddFriend        = NULL;
-static LGGRPCHandleRespIMP      gOrigGRPCHandleAddResp    = NULL;
-static LGGRPCHandleRespIMP      gOrigGRPCHandleSingleResp = NULL;
-static LGCoordHandleReqIMP      gOrigDataCoordHandleReq   = NULL;
-static LGCoordHandleReqIMP      gOrigCoordHandleReq       = NULL;
-static LGCoordAddFriendIMP      gOrigCoordAddFriend       = NULL;
-static LGUpdateReqAddFactoryIMP gOrigUpdateReqAddFactory  = NULL;
-static LGUILabelSetObjIMP       gOrigLabelSetText         = NULL;
-static LGUILabelSetObjIMP       gOrigLabelSetAttrText     = NULL;
+static LGUpdateReqAddFactoryIMP gOrigUpdateReqAddFactory = NULL;
+static LGGRPCAddFriendIMP       gOrigGRPCAddFriend       = NULL;
+static LGGRPCHandleRespIMP      gOrigGRPCHandleAddResp   = NULL;
 
-typedef struct {
-    Class                cls;
-    LGDidEndUpdateReqIMP orig;
-} LGDidEndEntry;
-
-#define LG_MAX_DID_END_HOOKS 48
-static LGDidEndEntry gLGDidEndMap[LG_MAX_DID_END_HOOKS];
-static int           gLGDidEndCount = 0;
-
-static pthread_mutex_t gLGAddMutex            = PTHREAD_MUTEX_INITIALIZER;
-static id              gLGCapturedGrpcSvc     = nil;
-static id              gLGLastAddSnap         = nil;
-static long long       gLGLastAddOrigSrc      = -1;
-static long long       gLGLastAddUsedSrc      = -1;
-static int             gLGLastAddRetryStage   = 0;
-static volatile int    gLGReqFactoryCount     = 0;
-static volatile int    gLGDataCoordCount      = 0;
-static volatile int    gLGFriendCoordCount    = 0;
-static volatile int    gLGGRPCAddSeenCount    = 0;
-static volatile int    gLGDidEndFailCount     = 0;
-static volatile int    gLGInBannerUI          = 0;
-static int64_t         gLGLastBannerUnix      = 0;
-static char            gLGLastNote[180]       = "none";
-static char            gLGHookSummary[96]     = "";
-static char            gLGDiscoveredClss[120] = "";
+static pthread_mutex_t gLGAddMutex          = PTHREAD_MUTEX_INITIALIZER;
+static id              gLGLastAddSnap       = nil;
+static long long       gLGLastAddOrigSrc    = -1;
+static long long       gLGLastAddUsedSrc    = -1;
+static int             gLGLastAddRetryStage = 0;
 
 static long long LGResolveAddSourceByName(const char *name) {
     if (!name) return 0;
@@ -787,135 +749,18 @@ static long long LGResolveAddSourceByName(const char *name) {
         (id)reqCls, lg_sel("addSourceTypeForAddSource:"), lg_str(name));
 }
 
-static void LGSanitizeOneLine(const char *src, char *dst, size_t dstSize) {
-    if (!dst || dstSize == 0) return;
-    if (!src) {
-        dst[0] = '\0';
-        return;
-    }
-    size_t j = 0;
-    for (size_t i = 0; src[i] != '\0' && j + 1 < dstSize; i++) {
-        char c = src[i];
-        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
-        if (c == ' ' && j > 0 && dst[j - 1] == ' ') continue;
-        dst[j++] = c;
-    }
-    dst[j] = '\0';
-}
-
-static void LGShowAddDiagBannerOnMain(void *raw) {
-    void *pool = objc_autoreleasePoolPush();
-    id msg = (id)raw;
-    if (!msg) {
-        objc_autoreleasePoolPop(pool);
-        return;
-    }
-
-    gLGInBannerUI = 1;
-    id host = nil;
-    id scene = LGFindBestWindowScene();
-    if (scene) {
-        id wins = msg_id_0(scene, "windows");
-        unsigned long wc = msg_uint_0(wins, "count");
-        for (unsigned long i = 0; i < wc; i++) {
-            id w = msg_id_uint(wins, "objectAtIndex:", i);
-            if (!w || msg_bool_0(w, "isHidden")) continue;
-            if (msg_bool_0(w, "isKeyWindow")) {
-                host = w;
-                break;
-            }
-            if (!host) host = w;
-        }
-    }
-    if (host) {
-        id banner = lg_alloc_init("UILabel");
-        if (banner) {
-            msg_void_1(banner, "setText:", msg);
-            msg_void_1(banner, "setTextColor:", msg_id_0((id)lg_cls("UIColor"), "whiteColor"));
-            msg_void_1(banner, "setBackgroundColor:",
-                       msg_id_dbl4((id)lg_cls("UIColor"), "colorWithRed:green:blue:alpha:", 0.08, 0.08, 0.12, 0.94));
-            msg_void_1(banner, "setFont:", msg_id_dbl((id)lg_cls("UIFont"), "systemFontOfSize:", 11.0));
-            msg_void_int(banner, "setTextAlignment:", LG_NSTextAlignmentCenter);
-            msg_void_int(banner, "setNumberOfLines:", 0);
-            msg_void_bool(banner, "setUserInteractionEnabled:", NO);
-            id layer = msg_id_0(banner, "layer");
-            msg_void_dbl(layer, "setCornerRadius:", 12.0);
-            msg_void_bool(layer, "setMasksToBounds:", YES);
-            msg_void_dbl(banner, "setAlpha:", 0.0);
-
-            CGRect hb = msg_rect_0(host, "bounds");
-            double maxW = hb.size.width - 24.0;
-            if (maxW < 180.0) maxW = 180.0;
-            CGSize sz = msg_size_size(banner, "sizeThatFits:", CGSizeMake(maxW - 18.0, 180.0));
-            double h = sz.height + 16.0;
-            if (h < 36.0) h = 36.0;
-            if (h > 190.0) h = 190.0;
-            LGEdgeInsets ins = msg_insets_0(host, "safeAreaInsets");
-            double y = hb.size.height - ins.bottom - h - 20.0;
-            if (y < ins.top + 40.0) y = ins.top + 40.0;
-            msg_void_rect(banner, "setFrame:", CGRectMake((hb.size.width - maxW) * 0.5, y, maxW, h));
-            msg_void_uint(banner, "setAutoresizingMask:", LG_UIViewAutoresizingFlexibleLR);
-            msg_void_1(host, "addSubview:", banner);
-
-            LGAddOpacityAnim(banner, 0.0, 1.0, 0.20);
-            msg_void_dbl(banner, "setAlpha:", 1.0);
-            /* Transfer owned +1 ref of banner to fade-out callback */
-            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
-                             dispatch_get_main_queue(), banner, LGToastFadeOutWork);
-        }
-    }
-    gLGInBannerUI = 0;
-
-    objc_release(msg);
-    objc_autoreleasePoolPop(pool);
-}
-
-static void LGShowAddDiagBanner(const char *utf8) {
-    if (!utf8 || !utf8[0]) return;
-    gLGLastBannerUnix = LGNowUnixSeconds();
-    void *pool = objc_autoreleasePoolPush();
-    id s = lg_str(utf8);
-    if (s) {
-        objc_retain(s);
-        dispatch_async_f(dispatch_get_main_queue(), s, LGShowAddDiagBannerOnMain);
-    }
-    objc_autoreleasePoolPop(pool);
-}
-
-static id LGSwizzledGRPCInit(id self, SEL _cmd, id factory, id perf, id ce) {
-    id res = gOrigGRPCInit ? gOrigGRPCInit(self, _cmd, factory, perf, ce) : self;
-    if (res) {
-        pthread_mutex_lock(&gLGAddMutex);
-        id old = gLGCapturedGrpcSvc;
-        gLGCapturedGrpcSvc = objc_retain(res);
-        pthread_mutex_unlock(&gLGAddMutex);
-        if (old) objc_release(old);
-    }
-    return res;
-}
-
 static id LGSwizzledUpdateReqAddFactory(id self, SEL _cmd, id snap, long long addSource,
                                         long long placement, long long cellIndex,
                                         id snapId, id compositeStoryId, id placementInfo,
                                         id selectedShortcutId, id sectionName, id pageSessionId) {
-    void *pool = objc_autoreleasePoolPush();
-    __sync_add_and_fetch(&gLGReqFactoryCount, 1);
     pthread_mutex_lock(&gLGAddMutex);
     id oldSnap = gLGLastAddSnap;
     gLGLastAddSnap       = snap ? objc_retain(snap) : nil;
     gLGLastAddOrigSrc    = addSource;
     gLGLastAddUsedSrc    = addSource;
     gLGLastAddRetryStage = 0;
-    const char *uid = "(nil)";
-    if (snap && msg_bool_sel(snap, "respondsToSelector:", lg_sel("userId"))) {
-        id uo = msg_id_0(snap, "userId");
-        const char *us = uo ? msg_cstr_0(uo, "UTF8String") : NULL;
-        if (us && us[0]) uid = us;
-    }
-    snprintf(gLGLastNote, sizeof(gLGLastNote), "reqAdd src=%lld uid=%.20s", addSource, uid);
     pthread_mutex_unlock(&gLGAddMutex);
     if (oldSnap) objc_release(oldSnap);
-    objc_autoreleasePoolPop(pool);
 
     return gOrigUpdateReqAddFactory
                ? gOrigUpdateReqAddFactory(self, _cmd, snap, addSource, placement, cellIndex,
@@ -926,28 +771,24 @@ static id LGSwizzledUpdateReqAddFactory(id self, SEL _cmd, id snap, long long ad
 
 static void LGSwizzledGRPCAddFriend(id self, SEL _cmd, id req, id queue, id handler) {
     void *pool = objc_autoreleasePoolPush();
-    __sync_add_and_fetch(&gLGGRPCAddSeenCount, 1);
-
     id snap = (req && msg_bool_sel(req, "respondsToSelector:", lg_sel("snapchatter")))
                   ? msg_id_0(req, "snapchatter")
                   : nil;
     long long src = (req && msg_bool_sel(req, "respondsToSelector:", lg_sel("addSource")))
                         ? msg_ll_0(req, "addSource")
                         : -1;
-
-    pthread_mutex_lock(&gLGAddMutex);
-    id oldSvc = gLGCapturedGrpcSvc;
-    gLGCapturedGrpcSvc = self ? objc_retain(self) : nil;
-    id oldSnap = gLGLastAddSnap;
-    gLGLastAddSnap       = snap ? objc_retain(snap) : nil;
-    gLGLastAddOrigSrc    = src;
-    gLGLastAddUsedSrc    = src;
-    gLGLastAddRetryStage = 0;
-    pthread_mutex_unlock(&gLGAddMutex);
-    if (oldSvc) objc_release(oldSvc);
-    if (oldSnap) objc_release(oldSnap);
-
+    if (snap) {
+        pthread_mutex_lock(&gLGAddMutex);
+        id oldSnap = gLGLastAddSnap;
+        gLGLastAddSnap       = objc_retain(snap);
+        gLGLastAddOrigSrc    = src;
+        gLGLastAddUsedSrc    = src;
+        gLGLastAddRetryStage = 0;
+        pthread_mutex_unlock(&gLGAddMutex);
+        if (oldSnap) objc_release(oldSnap);
+    }
     objc_autoreleasePoolPop(pool);
+
     if (gOrigGRPCAddFriend) {
         gOrigGRPCAddFriend(self, _cmd, req, queue, handler);
     }
@@ -1013,34 +854,6 @@ static void LGSwizzledGRPCHandleAddResp(id self, SEL _cmd, id resp, id err, id q
                 return;
             }
         }
-
-        /* All retries exhausted — surface exact server error & snapchatter uid */
-        char uidBuf[28] = "(nil)";
-        if (snap && msg_bool_sel(snap, "respondsToSelector:", lg_sel("userId"))) {
-            id uo = msg_id_0(snap, "userId");
-            const char *us = uo ? msg_cstr_0(uo, "UTF8String") : NULL;
-            if (us && us[0]) snprintf(uidBuf, sizeof(uidBuf), "%.24s", us);
-        }
-        char errBuf[120] = "none";
-        if (err) {
-            long code = msg_int_0(err, "code");
-            id domObj = msg_id_0(err, "domain");
-            id locObj = msg_id_0(err, "localizedDescription");
-            const char *dom = domObj ? msg_cstr_0(domObj, "UTF8String") : "";
-            const char *loc = locObj ? msg_cstr_0(locObj, "UTF8String") : "";
-            char cleanLoc[80];
-            LGSanitizeOneLine(loc, cleanLoc, sizeof(cleanLoc));
-            snprintf(errBuf, sizeof(errBuf), "%s(%ld) %s", dom ? dom : "", code, cleanLoc);
-        }
-        char respBuf[160] = "nil";
-        if (desc) {
-            LGSanitizeOneLine(msg_cstr_0(desc, "UTF8String"), respBuf, sizeof(respBuf));
-        }
-        char diag[384];
-        snprintf(diag, sizeof(diag),
-                 "AddFail src=%lld->%lld uid=%s | err=%s | resp=%s",
-                 origSrc, usedSrc, uidBuf, errBuf, respBuf);
-        LGShowAddDiagBanner(diag);
         if (snap) objc_release(snap);
     }
 
@@ -1048,192 +861,6 @@ static void LGSwizzledGRPCHandleAddResp(id self, SEL _cmd, id resp, id err, id q
     if (gOrigGRPCHandleAddResp) {
         gOrigGRPCHandleAddResp(self, _cmd, resp, err, queue, completionBlock);
     }
-}
-
-static void LGSwizzledGRPCHandleSingleResp(id self, SEL _cmd, id resp, id err, id queue, id completionBlock) {
-    void *pool = objc_autoreleasePoolPush();
-    id desc = resp ? msg_id_0(resp, "description") : nil;
-    BOOL hasFailure = (err != nil) || (desc && msg_bool_1(desc, "containsString:", lg_str("failures {")));
-    if (hasFailure) {
-        char errBuf[120] = "none";
-        if (err) {
-            long code = msg_int_0(err, "code");
-            id locObj = msg_id_0(err, "localizedDescription");
-            char cleanLoc[80];
-            LGSanitizeOneLine(locObj ? msg_cstr_0(locObj, "UTF8String") : "", cleanLoc, sizeof(cleanLoc));
-            snprintf(errBuf, sizeof(errBuf), "(%ld) %s", code, cleanLoc);
-        }
-        char respBuf[160] = "nil";
-        if (desc) {
-            LGSanitizeOneLine(msg_cstr_0(desc, "UTF8String"), respBuf, sizeof(respBuf));
-        }
-        char diag[320];
-        snprintf(diag, sizeof(diag), "FriendActFail err=%s | resp=%s", errBuf, respBuf);
-        LGShowAddDiagBanner(diag);
-    }
-    objc_autoreleasePoolPop(pool);
-    if (gOrigGRPCHandleSingleResp) {
-        gOrigGRPCHandleSingleResp(self, _cmd, resp, err, queue, completionBlock);
-    }
-}
-
-static void LGSwizzledDataCoordHandleReq(id self, SEL _cmd, id req) {
-    void *pool = objc_autoreleasePoolPush();
-    __sync_add_and_fetch(&gLGDataCoordCount, 1);
-    if (req) {
-        id desc = msg_id_0(req, "description");
-        char clean[120];
-        LGSanitizeOneLine(desc ? msg_cstr_0(desc, "UTF8String") : object_getClassName(req), clean, sizeof(clean));
-        pthread_mutex_lock(&gLGAddMutex);
-        snprintf(gLGLastNote, sizeof(gLGLastNote), "DC:%s", clean);
-        pthread_mutex_unlock(&gLGAddMutex);
-    }
-    objc_autoreleasePoolPop(pool);
-    if (gOrigDataCoordHandleReq) {
-        gOrigDataCoordHandleReq(self, _cmd, req);
-    }
-}
-
-static void LGSwizzledCoordHandleReq(id self, SEL _cmd, id req) {
-    __sync_add_and_fetch(&gLGFriendCoordCount, 1);
-    if (gOrigCoordHandleReq) {
-        gOrigCoordHandleReq(self, _cmd, req);
-    }
-}
-
-static void LGSwizzledCoordAddFriend(id self, SEL _cmd, id snap, long long addSource,
-                                     long long placement, long long cellIndex,
-                                     id snapId, id compositeStoryId, id pageSessionId,
-                                     id callbackQueue, id completionBlock) {
-    void *pool = objc_autoreleasePoolPush();
-    __sync_add_and_fetch(&gLGFriendCoordCount, 1);
-    pthread_mutex_lock(&gLGAddMutex);
-    id oldSnap = gLGLastAddSnap;
-    gLGLastAddSnap    = snap ? objc_retain(snap) : nil;
-    gLGLastAddOrigSrc = addSource;
-    snprintf(gLGLastNote, sizeof(gLGLastNote), "FC add src=%lld", addSource);
-    pthread_mutex_unlock(&gLGAddMutex);
-    if (oldSnap) objc_release(oldSnap);
-    objc_autoreleasePoolPop(pool);
-    if (gOrigCoordAddFriend) {
-        gOrigCoordAddFriend(self, _cmd, snap, addSource, placement, cellIndex,
-                            snapId, compositeStoryId, pageSessionId,
-                            callbackQueue, completionBlock);
-    }
-}
-
-static void LGSwizzledDidEndUpdateReq(id self, SEL _cmd, id req, BOOL success, id err) {
-    if (!success) {
-        void *pool = objc_autoreleasePoolPush();
-        __sync_add_and_fetch(&gLGDidEndFailCount, 1);
-        char errBuf[140] = "nil";
-        if (err) {
-            long code = msg_int_0(err, "code");
-            id domObj = msg_id_0(err, "domain");
-            id locObj = msg_id_0(err, "localizedDescription");
-            char cleanLoc[80];
-            LGSanitizeOneLine(locObj ? msg_cstr_0(locObj, "UTF8String") : "", cleanLoc, sizeof(cleanLoc));
-            snprintf(errBuf, sizeof(errBuf), "%s(%ld) %s",
-                     domObj ? msg_cstr_0(domObj, "UTF8String") : "", code, cleanLoc);
-        }
-        char reqBuf[100] = "nil";
-        if (req) {
-            id rd = msg_id_0(req, "description");
-            LGSanitizeOneLine(rd ? msg_cstr_0(rd, "UTF8String") : object_getClassName(req), reqBuf, sizeof(reqBuf));
-        }
-        char diag[360];
-        snprintf(diag, sizeof(diag), "DidEndFail[%s] err=%s | req=%s",
-                 object_getClassName(self), errBuf, reqBuf);
-        pthread_mutex_lock(&gLGAddMutex);
-        snprintf(gLGLastNote, sizeof(gLGLastNote), "%.175s", diag);
-        pthread_mutex_unlock(&gLGAddMutex);
-        LGShowAddDiagBanner(diag);
-        objc_autoreleasePoolPop(pool);
-    }
-
-    LGDidEndUpdateReqIMP orig = NULL;
-    Class c = object_getClass(self);
-    while (c && !orig) {
-        for (int i = 0; i < gLGDidEndCount; i++) {
-            if (gLGDidEndMap[i].cls == c) {
-                orig = gLGDidEndMap[i].orig;
-                break;
-            }
-        }
-        c = class_getSuperclass(c);
-    }
-    if (orig) {
-        orig(self, _cmd, req, success, err);
-    }
-}
-
-static void LGMaybeReportSWW(id textStr) {
-    if (gLGInBannerUI || !textStr) return;
-    if (!lg_is_kind(textStr, "NSString")) return;
-    /* Fast O(1) filter: "Something went wrong." is 21 bytes */
-    unsigned long len = msg_uint_0(textStr, "length");
-    if (len != 21 && len != 20) return;
-    const char *cs = msg_cstr_0(textStr, "UTF8String");
-    if (!cs) return;
-    if (strcmp(cs, "Something went wrong.") != 0 && strcmp(cs, "Something went wrong") != 0) return;
-
-    int64_t now = LGNowUnixSeconds();
-    if (now - gLGLastBannerUnix < 3) return;
-
-    char noteCopy[180];
-    pthread_mutex_lock(&gLGAddMutex);
-    snprintf(noteCopy, sizeof(noteCopy), "%s", gLGLastNote);
-    pthread_mutex_unlock(&gLGAddMutex);
-
-    char diag[440];
-    snprintf(diag, sizeof(diag),
-             "SWW! h=[%s] c(req=%d dc=%d fc=%d g=%d end=%d svc=%d) last=%s clss=%s",
-             gLGHookSummary,
-             gLGReqFactoryCount, gLGDataCoordCount, gLGFriendCoordCount,
-             gLGGRPCAddSeenCount, gLGDidEndFailCount,
-             gLGCapturedGrpcSvc ? 1 : 0,
-             noteCopy, gLGDiscoveredClss);
-    LGShowAddDiagBanner(diag);
-}
-
-static void LGSwizzledLabelSetText(id self, SEL _cmd, id text) {
-    if (gOrigLabelSetText) {
-        gOrigLabelSetText(self, _cmd, text);
-    }
-    if (!gLGInBannerUI && text) {
-        void *pool = objc_autoreleasePoolPush();
-        LGMaybeReportSWW(text);
-        objc_autoreleasePoolPop(pool);
-    }
-}
-
-static void LGSwizzledLabelSetAttrText(id self, SEL _cmd, id attrText) {
-    if (gOrigLabelSetAttrText) {
-        gOrigLabelSetAttrText(self, _cmd, attrText);
-    }
-    if (!gLGInBannerUI && attrText) {
-        void *pool = objc_autoreleasePoolPush();
-        if (lg_is_kind(attrText, "NSAttributedString") && msg_uint_0(attrText, "length") <= 22) {
-            LGMaybeReportSWW(msg_id_0(attrText, "string"));
-        }
-        objc_autoreleasePoolPop(pool);
-    }
-}
-
-static BOOL LGClassDirectlyImplements(Class cls, SEL sel) {
-    unsigned int count = 0;
-    Method *list = class_copyMethodList(cls, &count);
-    BOOL found = NO;
-    if (list) {
-        for (unsigned int i = 0; i < count; i++) {
-            if (method_getName(list[i]) == sel) {
-                found = YES;
-                break;
-            }
-        }
-        free(list);
-    }
-    return found;
 }
 
 static void LGInstallSnapKMHooks(void) {
@@ -1255,129 +882,29 @@ static void LGInstallSnapKMHooks(void) {
             }
         }
     }
-
-    int hReq = 0, hDC = 0, hFC = 0, hGI = 0, hGA = 0, hGH = 0, hGS = 0;
     Class reqCls = lg_cls("SCSnapchattersUpdateDataRequest");
     if (reqCls && !gOrigUpdateReqAddFactory) {
         Class meta = object_getClass((id)reqCls);
         Method m = meta ? class_getInstanceMethod(meta, lg_sel("addWithSnapchatter:addSource:placement:cellIndex:snapId:compositeStoryId:placementInfo:selectedShortcutId:sectionName:pageSessionId:")) : NULL;
         if (m) {
             gOrigUpdateReqAddFactory = (LGUpdateReqAddFactoryIMP)method_setImplementation(m, (IMP)LGSwizzledUpdateReqAddFactory);
-            hReq = 1;
-        }
-    }
-    Class dcCls = lg_cls("SCSnapchattersDataCoordinator");
-    if (dcCls && !gOrigDataCoordHandleReq) {
-        Method m = class_getInstanceMethod(dcCls, lg_sel("handleSnapchatterUpdateDataRequest:"));
-        if (m) {
-            gOrigDataCoordHandleReq = (LGCoordHandleReqIMP)method_setImplementation(m, (IMP)LGSwizzledDataCoordHandleReq);
-            hDC = 1;
         }
     }
     Class grpcCls = lg_cls("SCSnapchattersGRPCUpdateService");
     if (grpcCls) {
-        if (!gOrigGRPCInit) {
-            Method m = class_getInstanceMethod(grpcCls, lg_sel("initWithUnifiedGRPCClientFactory:performerProvider:circumstanceEngine:"));
-            if (m) {
-                gOrigGRPCInit = (LGGRPCInitIMP)method_setImplementation(m, (IMP)LGSwizzledGRPCInit);
-                hGI = 1;
-            }
-        }
         if (!gOrigGRPCAddFriend) {
             Method m = class_getInstanceMethod(grpcCls, lg_sel("addFriendWithUpdateRequest:completionQueue:completionHandler:"));
             if (m) {
                 gOrigGRPCAddFriend = (LGGRPCAddFriendIMP)method_setImplementation(m, (IMP)LGSwizzledGRPCAddFriend);
-                hGA = 1;
             }
         }
         if (!gOrigGRPCHandleAddResp) {
             Method m = class_getInstanceMethod(grpcCls, lg_sel("_handleAddFriendWithFriendsActionResponse:error:callbackQueue:completionBlock:"));
             if (m) {
                 gOrigGRPCHandleAddResp = (LGGRPCHandleRespIMP)method_setImplementation(m, (IMP)LGSwizzledGRPCHandleAddResp);
-                hGH = 1;
-            }
-        }
-        if (!gOrigGRPCHandleSingleResp) {
-            Method m = class_getInstanceMethod(grpcCls, lg_sel("_handleFriendActionResponse:error:callbackQueue:completionBlock:"));
-            if (m) {
-                gOrigGRPCHandleSingleResp = (LGGRPCHandleRespIMP)method_setImplementation(m, (IMP)LGSwizzledGRPCHandleSingleResp);
-                hGS = 1;
             }
         }
     }
-    Class coordCls = lg_cls("SCFriendingUpdateFriendCoordinator");
-    if (coordCls) {
-        if (!gOrigCoordHandleReq) {
-            Method m = class_getInstanceMethod(coordCls, lg_sel("handleSnapchatterUpdateDataRequest:"));
-            if (m) {
-                gOrigCoordHandleReq = (LGCoordHandleReqIMP)method_setImplementation(m, (IMP)LGSwizzledCoordHandleReq);
-                hFC |= 1;
-            }
-        }
-        if (!gOrigCoordAddFriend) {
-            Method m = class_getInstanceMethod(coordCls, lg_sel("addFriendWithSnapchatter:addSource:placement:cellIndex:snapId:compositeStoryId:pageSessionId:callbackQueue:completionBlock:"));
-            if (m) {
-                gOrigCoordAddFriend = (LGCoordAddFriendIMP)method_setImplementation(m, (IMP)LGSwizzledCoordAddFriend);
-                hFC |= 2;
-            }
-        }
-    }
-
-    /* Scan runtime classes for didEndSnapchattersUpdateDataRequest:withSuccess:error:
-       and discover any AddFriends / SnapchattersUpdate service class names */
-    if (gLGDidEndCount == 0) {
-        unsigned int numClasses = 0;
-        Class *allClasses = objc_copyClassList(&numClasses);
-        SEL didEndSel = lg_sel("didEndSnapchattersUpdateDataRequest:withSuccess:error:");
-        size_t discLen = 0;
-        gLGDiscoveredClss[0] = '\0';
-        if (allClasses) {
-            for (unsigned int i = 0; i < numClasses; i++) {
-                Class c = allClasses[i];
-                const char *nm = class_getName(c);
-                if (!nm || nm[0] != 'S' || nm[1] != 'C') continue;
-                if (gLGDidEndCount < LG_MAX_DID_END_HOOKS &&
-                    LGClassDirectlyImplements(c, didEndSel)) {
-                    Class sup = class_getSuperclass(c);
-                    if (!sup || !class_getInstanceMethod(sup, didEndSel)) {
-                        Method m = class_getInstanceMethod(c, didEndSel);
-                        if (m) {
-                            gLGDidEndMap[gLGDidEndCount].cls = c;
-                            gLGDidEndMap[gLGDidEndCount].orig = (LGDidEndUpdateReqIMP)method_setImplementation(m, (IMP)LGSwizzledDidEndUpdateReq);
-                            gLGDidEndCount++;
-                        }
-                    }
-                }
-                if (discLen + 36 < sizeof(gLGDiscoveredClss) &&
-                    (strstr(nm, "SnapchattersUpdate") || strstr(nm, "AddFriendsAction") || strstr(nm, "FriendAction"))) {
-                    int n = snprintf(gLGDiscoveredClss + discLen, sizeof(gLGDiscoveredClss) - discLen,
-                                     "%s%s", discLen ? "," : "", nm);
-                    if (n > 0) discLen += (size_t)n;
-                }
-            }
-            free(allClasses);
-        }
-    }
-
-    Class lblCls = lg_cls("UILabel");
-    if (lblCls) {
-        if (!gOrigLabelSetText) {
-            Method m = class_getInstanceMethod(lblCls, lg_sel("setText:"));
-            if (m) {
-                gOrigLabelSetText = (LGUILabelSetObjIMP)method_setImplementation(m, (IMP)LGSwizzledLabelSetText);
-            }
-        }
-        if (!gOrigLabelSetAttrText) {
-            Method m = class_getInstanceMethod(lblCls, lg_sel("setAttributedText:"));
-            if (m) {
-                gOrigLabelSetAttrText = (LGUILabelSetObjIMP)method_setImplementation(m, (IMP)LGSwizzledLabelSetAttrText);
-            }
-        }
-    }
-
-    snprintf(gLGHookSummary, sizeof(gLGHookSummary),
-             "R%d DC%d FC%d G%d%d%d%d E%d",
-             hReq, hDC, hFC, hGI, hGA, hGH, hGS, gLGDidEndCount);
 }
 
 /* =========================================================================
