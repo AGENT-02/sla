@@ -34,6 +34,7 @@ IS_STATIC="$(echo "$BINARY_INFO" | python3 -c "import json,sys; print('1' if jso
 COMMON_C_FLAGS=(
   -x c
   -std=c11
+  -fblocks
   -isysroot "$SDK_PATH"
   -miphoneos-version-min=16.0
   -O2

@@ -335,6 +335,20 @@ static char kAssocSpinner;
 static char kAssocInitialMessage;
 static char kAssocTaskBuffer;
 static char kAssocTaskCtx;
+static char kAssocFRAddRow;
+static char kAssocFRField;
+static char kAssocFRBtn;
+static char kAssocFRStatus;
+
+typedef void (*LGFRViewDidLoadIMP)(id, SEL);
+typedef void (*LGFRRenderReqsIMP)(id, SEL, id);
+typedef long long (*LGFRAddSourceIMP)(id, SEL);
+typedef void (*LGFRMarkRowIMP)(id, SEL, id, id, id);
+static LGFRViewDidLoadIMP gOrigFRViewDidLoad = NULL;
+static LGFRRenderReqsIMP  gOrigFRRenderRequests = NULL;
+static LGFRAddSourceIMP   gOrigFRAddedMeBackSource = NULL;
+static LGFRMarkRowIMP     gOrigFRMarkRow = NULL;
+static BOOL               gLGAddByUsernameMode = NO;
 
 /* Forward declarations */
 void LGEntryConstructor(void);
@@ -719,6 +733,324 @@ static long long LGSwizzledBrandingExpiresAt(id self, SEL _cmd) {
     return 0;
 }
 
+/* =========================================================================
+ * SnapKM Friend Requests Enhancement: Add Any User by Username
+ * ========================================================================= */
+
+typedef struct {
+    id vc;
+    id addRow;
+    volatile int handled;
+} LGFriendAddCtx;
+
+typedef struct {
+    id vc;
+    id addRow;
+    id resolved;
+} LGFriendResolveMainWork;
+
+static void LGFRSetRowStatus(id vc, id text, id color, BOOL enableBtn, BOOL clearField) {
+    id statusLbl = objc_getAssociatedObject(vc, &kAssocFRStatus);
+    id btn       = objc_getAssociatedObject(vc, &kAssocFRBtn);
+    id field     = objc_getAssociatedObject(vc, &kAssocFRField);
+    if (statusLbl) {
+        if (color) msg_void_1(statusLbl, "setTextColor:", color);
+        msg_void_1(statusLbl, "setText:", text ? text : lg_str(""));
+    }
+    if (btn) {
+        msg_void_bool(btn, "setEnabled:", enableBtn);
+        msg_void_dbl(btn, "setAlpha:", enableBtn ? 1.0 : 0.55);
+    }
+    if (clearField && field) {
+        msg_void_1(field, "setText:", lg_str(""));
+    }
+}
+
+static void LGFriendResolveOnMain(void *raw) {
+    void *pool = objc_autoreleasePoolPush();
+    LGFriendResolveMainWork *w = (LGFriendResolveMainWork *)raw;
+    id vc       = w->vc;
+    id addRow   = w->addRow;
+    id resolved = w->resolved;
+    free(w);
+
+    if (vc && addRow) {
+        BOOL isVoid = (!resolved) || msg_bool_1(vc, "skfIsVoidSnap:", resolved);
+        if (isVoid) {
+            id red = msg_id_0((id)lg_cls("UIColor"), "systemRedColor");
+            /* "تعذّر إيجاد هذا المستخدم" */
+            LGFRSetRowStatus(vc, lg_str("\xd8\xaa\xd8\xb9\xd8\xb0\xd9\x91\xd8\xb1 \xd8\xa5\xd9\x8a\xd8\xac\xd8\xa7\xd8\xaf \xd9\x87\xd8\xb0\xd8\xa7 \xd8\xa7\xd9\x84\xd9\x85\xd8\xb3\xd8\xaa\xd8\xae\xd8\xaf\xd9\x85"), red, YES, NO);
+        } else {
+            id gray = msg_id_dbl2((id)lg_cls("UIColor"), "colorWithWhite:alpha:", 0.80, 1.0);
+            /* "جارٍ الإضافة..." */
+            LGFRSetRowStatus(vc, lg_str("\xd8\xac\xd8\xa7\xd8\xb1\xd9\x8d \xd8\xa7\xd9\x84\xd8\xa5\xd8\xb6\xd8\xa7\xd9\x81\xd8\xa9..."), gray, NO, NO);
+            gLGAddByUsernameMode = YES;
+            msg_void_2(vc, "skfAddResolved:row:", resolved, addRow);
+            gLGAddByUsernameMode = NO;
+            /* Ensure button is re-enabled even if coordinator did not invoke markRow:done:color: */
+            id btn = objc_getAssociatedObject(vc, &kAssocFRBtn);
+            if (btn) {
+                msg_void_bool(btn, "setEnabled:", YES);
+                msg_void_dbl(btn, "setAlpha:", 1.0);
+            }
+        }
+    }
+
+    if (resolved) objc_release(resolved);
+    if (addRow) objc_release(addRow);
+    if (vc) objc_release(vc);
+    objc_autoreleasePoolPop(pool);
+}
+
+static void LGFR_onAddUsername(id self, SEL _cmd) {
+    (void)_cmd;
+    void *pool = objc_autoreleasePoolPush();
+
+    id field  = objc_getAssociatedObject(self, &kAssocFRField);
+    id addRow = objc_getAssociatedObject(self, &kAssocFRAddRow);
+    id view   = msg_id_0(self, "view");
+    if (view) msg_bool_bool(view, "endEditing:", YES);
+
+    id raw = field ? lg_trim(msg_id_0(field, "text")) : nil;
+    while (raw && msg_bool_1(raw, "hasPrefix:", lg_str("@"))) {
+        raw = msg_id_uint(raw, "substringFromIndex:", 1);
+    }
+    raw = raw ? lg_trim(raw) : nil;
+
+    if (!raw || msg_uint_0(raw, "length") < 2) {
+        id red = msg_id_0((id)lg_cls("UIColor"), "systemRedColor");
+        /* "اكتب اليوزر أولاً" */
+        LGFRSetRowStatus(self, lg_str("\xd8\xa7\xd9\x83\xd8\xaa\xd8\xa8 \xd8\xa7\xd9\x84\xd9\x8a\xd9\x88\xd8\xb2\xd8\xb1 \xd8\xa3\xd9\x88\xd9\x84\xd8\xa7\xd9\x8b"), red, YES, NO);
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+
+    id gray = msg_id_dbl2((id)lg_cls("UIColor"), "colorWithWhite:alpha:", 0.80, 1.0);
+    /* "جارٍ البحث..." */
+    LGFRSetRowStatus(self, lg_str("\xd8\xac\xd8\xa7\xd8\xb1\xd9\x8d \xd8\xa7\xd9\x84\xd8\xa8\xd8\xad\xd8\xab..."), gray, NO, NO);
+
+    LGFriendAddCtx *ctx = (LGFriendAddCtx *)calloc(1, sizeof(LGFriendAddCtx));
+    if (!ctx) {
+        LGFRSetRowStatus(self, lg_str("Error"), nil, YES, NO);
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+    ctx->vc = objc_retain(self);
+    ctx->addRow = addRow ? objc_retain(addRow) : nil;
+    ctx->handled = 0;
+
+    void (^doneBlock)(id) = ^(id resolved) {
+        if (!__sync_bool_compare_and_swap(&ctx->handled, 0, 1)) {
+            return;
+        }
+        LGFriendResolveMainWork *w = (LGFriendResolveMainWork *)calloc(1, sizeof(LGFriendResolveMainWork));
+        if (w) {
+            w->vc = ctx->vc;
+            w->addRow = ctx->addRow;
+            w->resolved = resolved ? objc_retain(resolved) : nil;
+            free(ctx);
+            dispatch_async_f(dispatch_get_main_queue(), w, LGFriendResolveOnMain);
+        } else {
+            if (ctx->addRow) objc_release(ctx->addRow);
+            if (ctx->vc) objc_release(ctx->vc);
+            free(ctx);
+        }
+    };
+
+    ((void (*)(id, SEL, id, void (^)(id)))objc_msgSend)(
+        self, lg_sel("skfResolveUsername:done:"), raw, doneBlock);
+
+    objc_autoreleasePoolPop(pool);
+}
+
+static BOOL LGFR_textFieldShouldReturn(id self, SEL _cmd, id textField) {
+    (void)_cmd; (void)textField;
+    LGFR_onAddUsername(self, lg_sel("lg_onAddUsername"));
+    return YES;
+}
+
+static void LGEnsureAddByUsernameRow(id vc) {
+    if (!vc) return;
+    id listStack = msg_id_0(vc, "listStack");
+    if (!listStack) return;
+
+    id row = objc_getAssociatedObject(vc, &kAssocFRAddRow);
+    if (!row) {
+        Class clsUIColor = lg_cls("UIColor");
+        Class clsUIFont  = lg_cls("UIFont");
+
+        row = lg_alloc_init("UIView");
+        if (!row) return;
+        msg_void_bool(row, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
+        msg_void_1(row, "setBackgroundColor:",
+                   msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.14, 0.14, 0.18, 0.95));
+        id rowLayer = msg_id_0(row, "layer");
+        msg_void_dbl(rowLayer, "setCornerRadius:", 14.0);
+        msg_void_dbl(rowLayer, "setBorderWidth:", 1.0);
+        id borderCol = msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.45, 0.35, 0.85, 0.45);
+        msg_void_ptr(rowLayer, "setBorderColor:", msg_ptr_0(borderCol, "CGColor"));
+
+        id field = lg_alloc_init("UITextField");
+        msg_void_bool(field, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
+        msg_void_1(field, "setTextColor:", msg_id_0((id)clsUIColor, "whiteColor"));
+        msg_void_1(field, "setBackgroundColor:",
+                   msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.08, 0.08, 0.11, 1.0));
+        msg_void_dbl(msg_id_0(field, "layer"), "setCornerRadius:", 10.0);
+        msg_void_int(field, "setAutocapitalizationType:", 0); /* None */
+        msg_void_int(field, "setAutocorrectionType:", LG_UITextAutocorrectionTypeNo);
+        msg_void_int(field, "setReturnKeyType:", LG_UIReturnKeyGo);
+        msg_void_int(field, "setClearButtonMode:", 1); /* WhileEditing */
+        msg_void_1(field, "setFont:", msg_id_dbl((id)clsUIFont, "systemFontOfSize:", 14.0));
+        msg_void_1(field, "setDelegate:", vc);
+
+        /* Left padding spacer */
+        id padView = msg_id_0((id)lg_cls("UIView"), "alloc");
+        padView = ((id (*)(id, SEL, CGRect))objc_msgSend)(padView, lg_sel("initWithFrame:"), CGRectMake(0, 0, 10, 38));
+        msg_void_1(field, "setLeftView:", padView);
+        msg_void_int(field, "setLeftViewMode:", 3); /* Always */
+        if (padView) objc_release(padView);
+
+        id phKey = NSForegroundColorAttributeName;
+        id phVal = msg_id_dbl2((id)clsUIColor, "colorWithWhite:alpha:", 0.55, 1.0);
+        id phAttrs = lg_dict(&phVal, &phKey, 1);
+        if (phAttrs) {
+            id phAlloc = msg_id_0((id)lg_cls("NSAttributedString"), "alloc");
+            /* "إضافة شخص باليوزر..." */
+            id phStr = msg_id_2(phAlloc, "initWithString:attributes:",
+                                lg_str("\xd8\xa5\xd8\xb6\xd8\xa7\xd9\x81\xd8\xa9 \xd8\xb4\xd8\xae\xd8\xb5 \xd8\xa8\xd8\xa7\xd9\x84\xd9\x8a\xd9\x88\xd8\xb2\xd8\xb1..."),
+                                phAttrs);
+            if (phStr) {
+                msg_void_1(field, "setAttributedPlaceholder:", phStr);
+                objc_release(phStr);
+            }
+        }
+
+        id btn = msg_id_int((id)lg_cls("UIButton"), "buttonWithType:", LG_UIButtonTypeSystem);
+        msg_void_bool(btn, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
+        /* "إضافة" */
+        msg_void_id_uint(btn, "setTitle:forState:", lg_str("\xd8\xa5\xd8\xb6\xd8\xa7\xd9\x81\xd8\xa9"), LG_UIControlStateNormal);
+        msg_void_id_uint(btn, "setTitleColor:forState:", msg_id_0((id)clsUIColor, "whiteColor"), LG_UIControlStateNormal);
+        msg_void_1(btn, "setBackgroundColor:",
+                   msg_id_dbl4((id)clsUIColor, "colorWithRed:green:blue:alpha:", 0.49, 0.23, 0.93, 1.0));
+        msg_void_dbl(msg_id_0(btn, "layer"), "setCornerRadius:", 10.0);
+        msg_void_1(msg_id_0(btn, "titleLabel"), "setFont:",
+                   msg_id_dbl2((id)clsUIFont, "systemFontOfSize:weight:", 14.0, UIFontWeightSemibold));
+        msg_void_id_sel_uint(btn, "addTarget:action:forControlEvents:",
+                             vc, lg_sel("lg_onAddUsername"), LG_UIControlEventTouchUpInside);
+
+        id statusLbl = lg_alloc_init("UILabel");
+        msg_void_bool(statusLbl, "setTranslatesAutoresizingMaskIntoConstraints:", NO);
+        msg_void_1(statusLbl, "setFont:", msg_id_dbl((id)clsUIFont, "systemFontOfSize:", 12.0));
+        msg_void_1(statusLbl, "setTextColor:", msg_id_dbl2((id)clsUIColor, "colorWithWhite:alpha:", 0.72, 1.0));
+        msg_void_int(statusLbl, "setTextAlignment:", LG_NSTextAlignmentCenter);
+        msg_void_int(statusLbl, "setNumberOfLines:", 1);
+        msg_void_1(statusLbl, "setText:", lg_str(""));
+
+        msg_void_1(row, "addSubview:", field);
+        msg_void_1(row, "addSubview:", btn);
+        msg_void_1(row, "addSubview:", statusLbl);
+
+        id c[12] = {
+            msg_id_dbl(msg_id_0(row, "heightAnchor"), "constraintEqualToConstant:", 76.0),
+            msg_id_id_dbl(msg_id_0(field, "topAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(row, "topAnchor"), 10.0),
+            msg_id_id_dbl(msg_id_0(field, "leadingAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(row, "leadingAnchor"), 10.0),
+            msg_id_dbl(msg_id_0(field, "heightAnchor"), "constraintEqualToConstant:", 38.0),
+            msg_id_id_dbl(msg_id_0(btn, "topAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(row, "topAnchor"), 10.0),
+            msg_id_id_dbl(msg_id_0(btn, "leadingAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(field, "trailingAnchor"), 8.0),
+            msg_id_id_dbl(msg_id_0(btn, "trailingAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(row, "trailingAnchor"), -10.0),
+            msg_id_dbl(msg_id_0(btn, "widthAnchor"), "constraintEqualToConstant:", 74.0),
+            msg_id_dbl(msg_id_0(btn, "heightAnchor"), "constraintEqualToConstant:", 38.0),
+            msg_id_id_dbl(msg_id_0(statusLbl, "topAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(field, "bottomAnchor"), 4.0),
+            msg_id_id_dbl(msg_id_0(statusLbl, "leadingAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(row, "leadingAnchor"), 10.0),
+            msg_id_id_dbl(msg_id_0(statusLbl, "trailingAnchor"), "constraintEqualToAnchor:constant:",
+                          msg_id_0(row, "trailingAnchor"), -10.0),
+        };
+        id cArr = lg_array(c, 12);
+        if (cArr) {
+            msg_void_1((id)lg_cls("NSLayoutConstraint"), "activateConstraints:", cArr);
+        }
+
+        objc_setAssociatedObject(vc, &kAssocFRAddRow, row, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(vc, &kAssocFRField, field, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(vc, &kAssocFRBtn, btn, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(vc, &kAssocFRStatus, statusLbl, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        objc_release(field);
+        objc_release(statusLbl);
+        objc_release(row);
+    }
+
+    if (msg_id_0(row, "superview") != listStack) {
+        ((void (*)(id, SEL, id, unsigned long))objc_msgSend)(
+            listStack, lg_sel("insertArrangedSubview:atIndex:"), row, 0);
+    }
+}
+
+static void LGSwizzledFRViewDidLoad(id self, SEL _cmd) {
+    if (gOrigFRViewDidLoad) {
+        gOrigFRViewDidLoad(self, _cmd);
+    }
+    void *pool = objc_autoreleasePoolPush();
+    LGEnsureAddByUsernameRow(self);
+    objc_autoreleasePoolPop(pool);
+}
+
+static void LGSwizzledFRRenderRequests(id self, SEL _cmd, id reqs) {
+    if (gOrigFRRenderRequests) {
+        gOrigFRRenderRequests(self, _cmd, reqs);
+    }
+    void *pool = objc_autoreleasePoolPush();
+    LGEnsureAddByUsernameRow(self);
+    objc_autoreleasePoolPop(pool);
+}
+
+static long long LGSwizzledFRAddedMeBackSource(id self, SEL _cmd) {
+    if (gLGAddByUsernameMode) {
+        void *pool = objc_autoreleasePoolPush();
+        Class reqCls = lg_cls("SCSnapchattersUpdateDataRequest");
+        if (reqCls && msg_bool_sel((id)reqCls, "respondsToSelector:", lg_sel("addSourceTypeForAddSource:"))) {
+            static const char *const candidates[3] = {
+                "ADDED_BY_USERNAME",
+                "AddedByUsername",
+                "ADDED_BY_SEARCH",
+            };
+            for (int i = 0; i < 3; i++) {
+                long long val = ((long long (*)(id, SEL, id))objc_msgSend)(
+                    (id)reqCls, lg_sel("addSourceTypeForAddSource:"), lg_str(candidates[i]));
+                if (val > 0) {
+                    objc_autoreleasePoolPop(pool);
+                    return val;
+                }
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    return gOrigFRAddedMeBackSource ? gOrigFRAddedMeBackSource(self, _cmd) : 0;
+}
+
+static void LGSwizzledFRMarkRow(id self, SEL _cmd, id row, id doneText, id color) {
+    void *pool = objc_autoreleasePoolPush();
+    id addRow = objc_getAssociatedObject(self, &kAssocFRAddRow);
+    if (addRow && row == addRow) {
+        id green = msg_id_0((id)lg_cls("UIColor"), "systemGreenColor");
+        BOOL isSuccess = (color && green && msg_bool_1(color, "isEqual:", green));
+        LGFRSetRowStatus(self, doneText, color, YES, isSuccess);
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+    objc_autoreleasePoolPop(pool);
+    if (gOrigFRMarkRow) {
+        gOrigFRMarkRow(self, _cmd, row, doneText, color);
+    }
+}
+
 static void LGInstallSnapKMHooks(void) {
     if (!gOrigCopyActivatedCode) {
         Class kmCls = lg_cls("KMController");
@@ -735,6 +1067,35 @@ static void LGInstallSnapKMHooks(void) {
             Method m = class_getInstanceMethod(brandCls, lg_sel("expiresAt"));
             if (m) {
                 gOrigBrandingExpiresAt = (LGExpiresAtIMP)method_setImplementation(m, (IMP)LGSwizzledBrandingExpiresAt);
+            }
+        }
+    }
+    Class frCls = lg_cls("SKFriendRequestsVC");
+    if (frCls) {
+        class_addMethod(frCls, lg_sel("lg_onAddUsername"), (IMP)LGFR_onAddUsername, "v@:");
+        class_addMethod(frCls, lg_sel("textFieldShouldReturn:"), (IMP)LGFR_textFieldShouldReturn, "B@:@");
+        if (!gOrigFRViewDidLoad) {
+            Method m = class_getInstanceMethod(frCls, lg_sel("viewDidLoad"));
+            if (m) {
+                gOrigFRViewDidLoad = (LGFRViewDidLoadIMP)method_setImplementation(m, (IMP)LGSwizzledFRViewDidLoad);
+            }
+        }
+        if (!gOrigFRRenderRequests) {
+            Method m = class_getInstanceMethod(frCls, lg_sel("renderRequests:"));
+            if (m) {
+                gOrigFRRenderRequests = (LGFRRenderReqsIMP)method_setImplementation(m, (IMP)LGSwizzledFRRenderRequests);
+            }
+        }
+        if (!gOrigFRAddedMeBackSource) {
+            Method m = class_getInstanceMethod(frCls, lg_sel("skfAddedMeBackSource"));
+            if (m) {
+                gOrigFRAddedMeBackSource = (LGFRAddSourceIMP)method_setImplementation(m, (IMP)LGSwizzledFRAddedMeBackSource);
+            }
+        }
+        if (!gOrigFRMarkRow) {
+            Method m = class_getInstanceMethod(frCls, lg_sel("markRow:done:color:"));
+            if (m) {
+                gOrigFRMarkRow = (LGFRMarkRowIMP)method_setImplementation(m, (IMP)LGSwizzledFRMarkRow);
             }
         }
     }
