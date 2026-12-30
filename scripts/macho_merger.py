@@ -1078,8 +1078,9 @@ def merge_slice(host_bytes: bytes, payload_bytes: bytes, entry_symbol: str = "_L
             if seal_off + len(seal_blob) > len(lg_data_seg.data):
                 raise ValueError("LGSEAL10 struct truncated in __LG_DATA")
             lg_data_seg.data[seal_off : seal_off + len(seal_blob)] = seal_blob
+            arch_label = "arm64e" if (host.cpusubtype & 0xFF) == 2 else "arm64"
             print(
-                f"  [merge] Sealed byte-level SHA-256 ({host.arch_name}): {digest.hex()} "
+                f"  [merge] Sealed byte-level SHA-256 ({arch_label}): {digest.hex()} "
                 f"(hostText={hex(text_start)}+{hex(text_len)}, lgText={hex(lg_text_rva)}+{hex(lg_text_len)})"
             )
 
