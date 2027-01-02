@@ -14,6 +14,7 @@ struct ContentView: View {
             if showSearch { searchBar } else { topBar }
             progressBar
             YouTubeWebView(webView: model.webView)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(bg)
             tabBar
         }
@@ -132,6 +133,8 @@ struct ContentView: View {
                                 Text(tab.title)
                                     .font(.system(size: 10))
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                                    .allowsTightening(true)
                             }
                         }
                         .foregroundColor(model.selectedTab == tab ? .white : Color(white: 0.85))

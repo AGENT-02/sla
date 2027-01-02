@@ -47,8 +47,25 @@ enum Injection {
         } catch (e) {}
       }
 
+      // Inline playback like the org app: without playsinline,
+      // iOS forces the native AVPlayer fullscreen on tap even
+      // when allowsInlineMediaPlayback is true.
+      function fixVideos() {
+        try {
+          var vids = document.querySelectorAll('video');
+          for (var i = 0; i < vids.length; i++) {
+            var v = vids[i];
+            if (!v.hasAttribute('playsinline')) v.setAttribute('playsinline', '');
+            if (!v.hasAttribute('webkit-playsinline')) v.setAttribute('webkit-playsinline', '');
+            v.playsInline = true;
+          }
+        } catch (e) {}
+      }
+
       applyStyle();
-      document.addEventListener('DOMContentLoaded', applyStyle);
+      fixVideos();
+      document.addEventListener('DOMContentLoaded', function () { applyStyle(); fixVideos(); });
+      setInterval(fixVideos, 500);
 
       // YouTube is an SPA: re-apply after client-side navigation
       // and whenever the DOM mutates enough to drop our style.
@@ -56,11 +73,11 @@ enum Injection {
       function schedule() {
         if (pending) return;
         pending = true;
-        requestAnimationFrame(function () { pending = false; applyStyle(); });
+        requestAnimationFrame(function () { pending = false; applyStyle(); fixVideos(); });
       }
       try {
         new MutationObserver(schedule).observe(document.documentElement, {
-          childList: true, subtree: false
+          childList: true, subtree: true
         });
       } catch (e) {}
       ['pushState', 'replaceState'].forEach(function (name) {
