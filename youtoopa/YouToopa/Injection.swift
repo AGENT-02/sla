@@ -55,8 +55,8 @@ enum Injection {
           var vids = document.querySelectorAll('video');
           for (var i = 0; i < vids.length; i++) {
             var v = vids[i];
-            if (!v.hasAttribute('playsinline')) v.setAttribute('playsinline', '');
-            if (!v.hasAttribute('webkit-playsinline')) v.setAttribute('webkit-playsinline', '');
+            if (!v.hasAttribute('playsinline')) v.setAttribute('playsinline', '1');
+            if (!v.hasAttribute('webkit-playsinline')) v.setAttribute('webkit-playsinline', '1');
             v.playsInline = true;
           }
         } catch (e) {}
@@ -77,12 +77,45 @@ enum Injection {
         } catch (err) {}
       }, true);
       function fullscreenAllowed() { return Date.now() < allowFullscreenUntil; }
+      // Capture-phase play listener: stamp playsinline on the
+      // target before playback progresses, even for videos the
+      // observer/interval hasn't seen yet.
+      document.addEventListener('play', function (e) {
+        try {
+          var v = e.target;
+          if (v && v.tagName === 'VIDEO') {
+            v.setAttribute('playsinline', '1');
+            v.setAttribute('webkit-playsinline', '1');
+            v.playsInline = true;
+          }
+        } catch (err) {}
+      }, true);
       try {
         var origEnterFS = HTMLVideoElement.prototype.webkitEnterFullscreen;
         if (origEnterFS) {
           HTMLVideoElement.prototype.webkitEnterFullscreen = function () {
             if (!fullscreenAllowed()) return;
             return origEnterFS.apply(this, arguments);
+          };
+        }
+      } catch (e) {}
+      // webkitSetPresentationMode('fullscreen') is the other
+      // door into native AVPlayer (likely how v4 was bypassed).
+      // Block only 'fullscreen'; 'inline'/'picture-in-picture'
+      // pass through, as does fullscreen after a real button tap.
+      try {
+        var origSetMode = HTMLVideoElement.prototype.webkitSetPresentationMode;
+        if (origSetMode) {
+          HTMLVideoElement.prototype.webkitSetPresentationMode = function (mode) {
+            if (mode === 'fullscreen' && !fullscreenAllowed()) return;
+            return origSetMode.apply(this, arguments);
+          };
+        }
+        var origEnterFSCap = HTMLVideoElement.prototype.webkitEnterFullScreen;
+        if (origEnterFSCap) {
+          HTMLVideoElement.prototype.webkitEnterFullScreen = function () {
+            if (!fullscreenAllowed()) return;
+            return origEnterFSCap.apply(this, arguments);
           };
         }
       } catch (e) {}
@@ -107,8 +140,8 @@ enum Injection {
         var origPlay = HTMLMediaElement.prototype.play;
         HTMLMediaElement.prototype.play = function () {
           try {
-            this.setAttribute('playsinline', '');
-            this.setAttribute('webkit-playsinline', '');
+            this.setAttribute('playsinline', '1');
+            this.setAttribute('webkit-playsinline', '1');
             this.playsInline = true;
           } catch (err) {}
           return origPlay.apply(this, arguments);

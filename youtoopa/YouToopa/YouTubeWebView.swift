@@ -58,7 +58,8 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
         let script = WKUserScript(
             source: Injection.js,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
+            // Player may live in an iframe; inject everywhere.
+            forMainFrameOnly: false
         )
         config.userContentController.addUserScript(script)
 
@@ -139,6 +140,26 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
         }
         let internalHosts = ["youtube.com", "youtu.be", "google.com",
                              "googleusercontent.com", "gstatic.com", "ytimg.com"]
+        // Force inline playback at the URL level: without
+        // playsinline=1 YouTube's player goes native fullscreen
+        // on iOS despite allowsInlineMediaPlayback. Redirect
+        // watch/shorts loads that lack the param (loop-safe:
+        // the redirected URL carries it, so it passes through).
+        let isYouTube = host == "youtube.com" || host.hasSuffix(".youtube.com")
+        let needsInline = url.path.hasPrefix("/watch") || url.path.hasPrefix("/shorts/")
+        let hasInline = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.contains(where: { $0.name == "playsinline" }) ?? false
+        if isYouTube, needsInline, !hasInline,
+           navigationAction.targetFrame?.isMainFrame ?? true,
+           var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.queryItems = (components.queryItems ?? [])
+                + [URLQueryItem(name: "playsinline", value: "1")]
+            if let redirected = components.url {
+                decisionHandler(.cancel)
+                webView.load(URLRequest(url: redirected))
+                return
+            }
+        }
         if internalHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
             decisionHandler(.allow)
         } else if navigationAction.navigationType == .linkActivated {
