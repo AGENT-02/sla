@@ -80,11 +80,55 @@ enum Injection {
         var el = v && v.closest ? v.closest('#player, .html5-video-player, ytm-player, #movie_player') : null;
         return el || document.querySelector('#player, .html5-video-player, ytm-player, #movie_player');
       }
+      var ytfsSaved = [];
+      function ytfsApplyStyles(on) {
+        if (!on) {
+          for (var i = 0; i < ytfsSaved.length; i++) {
+            try { ytfsSaved[i][0].style.cssText = ytfsSaved[i][1]; } catch (e) {}
+          }
+          ytfsSaved = [];
+          return;
+        }
+        var v = document.querySelector('video');
+        if (!v) return;
+        var container = ytfsPlayer();
+        var chain = [];
+        var node = v;
+        while (node && node !== document.body) {
+          chain.push(node);
+          if (container && node === container) break;
+          node = node.parentElement;
+        }
+        ytfsSaved = chain.map(function (el) { return [el, el.style.cssText]; });
+        chain.forEach(function (el) {
+          try {
+            var st = el.style;
+            st.setProperty('position', 'fixed', 'important');
+            st.setProperty('inset', '0', 'important');
+            st.setProperty('top', '0', 'important');
+            st.setProperty('left', '0', 'important');
+            st.setProperty('width', '100vw', 'important');
+            st.setProperty('height', '100dvh', 'important');
+            st.setProperty('max-width', 'none', 'important');
+            st.setProperty('max-height', 'none', 'important');
+            st.setProperty('margin', '0', 'important');
+            st.setProperty('padding', '0', 'important');
+            st.setProperty('transform', 'none', 'important');
+            st.setProperty('background', '#000', 'important');
+            st.setProperty('object-fit', 'contain', 'important');
+          } catch (e) {}
+        });
+        try { v.style.setProperty('z-index', '0', 'important'); } catch (e) {}
+        if (container) {
+          try { container.style.setProperty('z-index', '2147483646', 'important'); } catch (e) {}
+        }
+      }
       function ytfsSet(on) {
         ytfsOn = on;
         var el = ytfsPlayer();
         document.documentElement.classList.toggle('ytfs-on', on);
         if (el) el.classList.toggle('ytfs-player', on);
+        ytfsApplyStyles(on);
         var close = document.getElementById('ytfs-close');
         if (on && !close) {
           close = document.createElement('button');
@@ -107,6 +151,11 @@ enum Injection {
         } catch (e) {}
         ytfsNotify();
         window.dispatchEvent(new Event('resize'));
+        try {
+          var v = document.querySelector('video');
+          if (v) { var pr2 = v.play(); if (pr2 && pr2.catch) pr2.catch(function () {}); }
+        } catch (e) {}
+        setTimeout(function () { window.dispatchEvent(new Event('resize')); }, 50);
       }
       document.addEventListener('click', function (e) {
         try {
