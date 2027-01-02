@@ -33,7 +33,7 @@ enum YouTab: String, CaseIterable {
     }
 }
 
-final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
     // m.youtube.com: the mobile site is far lighter than desktop www,
     // its layout is designed for phone widths, and it supports
     // Home / Shorts / Subscriptions / You routes. Desktop www in a
@@ -45,8 +45,6 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKScript
     @Published var progress: Double = 0
     @Published var isLoading = false
     @Published var isWatchPage = false
-    @Published var debugText: String? = nil
-    private var debugHide: DispatchWorkItem? = nil
     private var cancellables = Set<AnyCancellable>()
 
     override init() {
@@ -64,13 +62,11 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKScript
             forMainFrameOnly: false
         )
         config.userContentController.addUserScript(script)
-        // ytdebug handler added after init via weak proxy below
 
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
 
         webView.navigationDelegate = self
-        webView.configuration.userContentController.add(WeakScriptHandler(self), name: "ytdebug")
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.backgroundColor = UIColor(red: 15/255, green: 15/255, blue: 15/255, alpha: 1)
         webView.backgroundColor = webView.scrollView.backgroundColor
@@ -120,19 +116,6 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKScript
               let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
         else { return }
         load(path: "/results?search_query=\(encoded)")
-    }
-
-    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-        guard m.name == "ytdebug" else { return }
-        let text = String(describing: m.body)
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.debugText = text
-            self.debugHide?.cancel()
-            let work = DispatchWorkItem { [weak self] in self?.debugText = nil }
-            self.debugHide = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
-        }
     }
 
     private func syncTab(with url: URL?) {
@@ -191,13 +174,4 @@ struct YouTubeWebView: UIViewRepresentable {
     let webView: WKWebView
     func makeUIView(context: Context) -> WKWebView { webView }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
-}
-
-
-final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
-    weak var target: WKScriptMessageHandler?
-    init(_ t: WKScriptMessageHandler) { target = t }
-    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-        target?.userContentController(c, didReceive: m)
-    }
 }
