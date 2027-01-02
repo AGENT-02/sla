@@ -1,0 +1,158 @@
+import SwiftUI
+import WebKit
+import Combine
+
+enum YouTab: String, CaseIterable {
+    case home, shorts, create, subscriptions, you
+
+    var title: String {
+        switch self {
+        case .home: return "Home"
+        case .shorts: return "Shorts"
+        case .create: return ""
+        case .subscriptions: return "Subscriptions"
+        case .you: return "You"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .home: return "house.fill"
+        case .shorts: return "play.rectangle.on.rectangle.fill"
+        case .create: return "plus.circle"
+        case .subscriptions: return "rectangle.stack.fill"
+        case .you: return "person.crop.circle.fill"
+        }
+    }
+
+    var path: String {
+        switch self {
+        case .home: return "/"
+        case .shorts: return "/shorts"
+        case .create: return "/upload"
+        case .subscriptions: return "/feed/subscriptions"
+        case .you: return "/feed/you"
+        }
+    }
+}
+
+final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
+    // m.youtube.com: the mobile site is far lighter than desktop www,
+    // its layout is designed for phone widths, and it supports
+    // Home / Shorts / Subscriptions / You routes. Desktop www in a
+    // phone webview is the main reason other YouTube IPAs lag.
+    static let base = "https://m.youtube.com"
+
+    let webView: WKWebView
+    @Published var selectedTab: YouTab = .home
+    @Published var progress: Double = 0
+    @Published var isLoading = false
+    private var cancellables = Set<AnyCancellable>()
+
+    override init() {
+        let config = WKWebViewConfiguration()
+        // Persistent store: Google login cookies survive relaunch.
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsPictureInPictureMediaPlayback = true
+
+        let script = WKUserScript(
+            source: Injection.js,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        config.userContentController.addUserScript(script)
+
+        webView = WKWebView(frame: .zero, configuration: config)
+        super.init()
+
+        webView.navigationDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        webView.scrollView.backgroundColor = UIColor(red: 15/255, green: 15/255, blue: 15/255, alpha: 1)
+        webView.backgroundColor = webView.scrollView.backgroundColor
+        webView.isOpaque = false
+        // Present as iPhone Safari so Google serves the mobile site
+        // and its normal sign-in pages.
+        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+        let refresh = UIRefreshControl()
+        refresh.tintColor = .white
+        refresh.addTarget(self, action: #selector(reload), for: .valueChanged)
+        webView.scrollView.refreshControl = refresh
+
+        webView.publisher(for: \.estimatedProgress)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.progress = $0 }
+            .store(in: &cancellables)
+        webView.publisher(for: \.isLoading)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                self?.isLoading = $0
+                if !$0 { self?.webView.scrollView.refreshControl?.endRefreshing() }
+            }
+            .store(in: &cancellables)
+        webView.publisher(for: \.url)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] url in self?.syncTab(with: url) }
+            .store(in: &cancellables)
+
+        load(path: YouTab.home.path)
+    }
+
+    @objc private func reload() { webView.reload() }
+
+    func load(path: String) {
+        guard let url = URL(string: Self.base + path) else { return }
+        webView.load(URLRequest(url: url))
+    }
+
+    func open(tab: YouTab) {
+        selectedTab = tab
+        load(path: tab.path)
+    }
+
+    func search(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
+        else { return }
+        load(path: "/results?search_query=\(encoded)")
+    }
+
+    private func syncTab(with url: URL?) {
+        guard let path = url?.path else { return }
+        if path.hasPrefix("/shorts") { selectedTab = .shorts }
+        else if path.hasPrefix("/feed/subscriptions") { selectedTab = .subscriptions }
+        else if path.hasPrefix("/feed/you") || path.hasPrefix("/feed/library") { selectedTab = .you }
+        else if path == "/" { selectedTab = .home }
+    }
+
+    // Keep YouTube + Google sign-in inside the webview; send
+    // everything else (external links in descriptions) to Safari.
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url,
+              let host = url.host?.lowercased() else {
+            decisionHandler(.allow)
+            return
+        }
+        let internalHosts = ["youtube.com", "youtu.be", "google.com",
+                             "googleusercontent.com", "gstatic.com", "ytimg.com"]
+        if internalHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            decisionHandler(.allow)
+        } else if navigationAction.navigationType == .linkActivated {
+            UIApplication.shared.open(url)
+            decisionHandler(.cancel)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+}
+
+struct YouTubeWebView: UIViewRepresentable {
+    let webView: WKWebView
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
