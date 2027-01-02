@@ -8,6 +8,8 @@ struct ContentView: View {
     @State private var showSearch = false
     @State private var query = ""
     @FocusState private var searchFocused: Bool
+    /// Bubble center x while dragging the tab pill; nil when settled.
+    @State private var dragCenterX: CGFloat? = nil
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -123,28 +125,84 @@ struct ContentView: View {
     // MARK: - Floating tab pill (org YouTube style)
 
     private var tabPill: some View {
-        HStack(spacing: 0) {
-            ForEach(YouTab.allCases, id: \.self) { tab in
-                Button { model.open(tab: tab) } label: {
-                    Image(systemName: tab.symbol(selected: model.selectedTab == tab))
-                        .font(.system(size: 22, weight: .medium))
-                        .foregroundColor(model.selectedTab == tab ? .white : Color(white: 0.55))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 56)
-                        .contentShape(Rectangle())
+        GeometryReader { geo in
+            let innerW = geo.size.width - 16
+            let tabW = innerW / CGFloat(YouTab.allCases.count)
+            let selectedIdx = YouTab.allCases.firstIndex(of: model.selectedTab) ?? 0
+            let settledCenter = tabW * (CGFloat(selectedIdx) + 0.5)
+            let center = min(max(dragCenterX ?? settledCenter, tabW / 2), innerW - tabW / 2)
+            let nearestIdx = min(max(Int(center / tabW), 0), YouTab.allCases.count - 1)
+
+            ZStack(alignment: .leading) {
+                // Selection bubble follows the finger, springs to tab on release
+                Capsule()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(width: tabW - 10, height: 44)
+                    .offset(x: center - (tabW - 10) / 2)
+                HStack(spacing: 0) {
+                    ForEach(Array(YouTab.allCases.enumerated()), id: \.element) { idx, tab in
+                        Image(systemName: tab.symbol(selected: nearestIdx == idx))
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundColor(nearestIdx == idx ? .white : Color(white: 0.55))
+                            .frame(width: tabW, height: 56)
+                            .contentShape(Rectangle())
+                    }
                 }
-                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 8)
+            .frame(height: 56)
+            .modifier(LiquidGlassPill())
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        // value.location is in pill coordinates incl. 8pt padding
+                        dragCenterX = value.location.x - 8
+                    }
+                    .onEnded { value in
+                        let x = min(max(value.location.x - 8, tabW / 2), innerW - tabW / 2)
+                        let idx = min(max(Int(x / tabW), 0), YouTab.allCases.count - 1)
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                            dragCenterX = nil
+                        }
+                        let tab = YouTab.allCases[idx]
+                        if tab != model.selectedTab { model.open(tab: tab) }
+                    }
+            )
+            .animation(dragCenterX == nil ? .spring(response: 0.32, dampingFraction: 0.78) : nil,
+                       value: center)
         }
-        .padding(.horizontal, 8)
-        .background(
+        .frame(height: 56)
+        .padding(.horizontal, 28)
+        .padding(.bottom, 10)
+    }
+}
+
+/// Liquid Glass on iOS 26+, material fallback below.
+/// Compiler guard: glassEffect needs the iOS 26 SDK (Xcode 26+);
+/// older CI SDKs compile the fallback only.
+private struct LiquidGlassPill: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        } else {
+            fallback(content)
+        }
+        #else
+        fallback(content)
+        #endif
+    }
+
+    private func fallback(_ content: Content) -> some View {
+        content.background(
             Capsule()
                 .fill(.ultraThinMaterial)
                 .overlay(Capsule().fill(Color(white: 0.12).opacity(0.55)))
                 .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
                 .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
         )
-        .padding(.horizontal, 28)
-        .padding(.bottom, 10)
     }
 }

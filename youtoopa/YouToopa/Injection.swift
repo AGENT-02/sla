@@ -62,6 +62,59 @@ enum Injection {
         } catch (e) {}
       }
 
+      // Fullscreen guard: YouTube's mobile player calls
+      // webkitEnterFullscreen on tap, which iOS turns into the
+      // native AVPlayer UI. Block it unless the user actually
+      // tapped YouTube's own fullscreen button (flag window 1s).
+      var allowFullscreenUntil = 0;
+      document.addEventListener('click', function (e) {
+        try {
+          var t = e.target;
+          var btn = t && t.closest
+            ? t.closest('.fullscreen-icon, button[aria-label*="fullscreen" i], [aria-label*="full screen" i]')
+            : null;
+          if (btn) allowFullscreenUntil = Date.now() + 1000;
+        } catch (err) {}
+      }, true);
+      function fullscreenAllowed() { return Date.now() < allowFullscreenUntil; }
+      try {
+        var origEnterFS = HTMLVideoElement.prototype.webkitEnterFullscreen;
+        if (origEnterFS) {
+          HTMLVideoElement.prototype.webkitEnterFullscreen = function () {
+            if (!fullscreenAllowed()) return;
+            return origEnterFS.apply(this, arguments);
+          };
+        }
+      } catch (e) {}
+      try {
+        var origReqFS = Element.prototype.requestFullscreen;
+        if (origReqFS) {
+          Element.prototype.requestFullscreen = function () {
+            if (!fullscreenAllowed()) return Promise.resolve();
+            return origReqFS.apply(this, arguments);
+          };
+        }
+        var origWebkitReqFS = Element.prototype.webkitRequestFullscreen;
+        if (origWebkitReqFS) {
+          Element.prototype.webkitRequestFullscreen = function () {
+            if (!fullscreenAllowed()) return;
+            return origWebkitReqFS.apply(this, arguments);
+          };
+        }
+      } catch (e) {}
+      // playsinline must be set before play(), not after.
+      try {
+        var origPlay = HTMLMediaElement.prototype.play;
+        HTMLMediaElement.prototype.play = function () {
+          try {
+            this.setAttribute('playsinline', '');
+            this.setAttribute('webkit-playsinline', '');
+            this.playsInline = true;
+          } catch (err) {}
+          return origPlay.apply(this, arguments);
+        };
+      } catch (e) {}
+
       applyStyle();
       fixVideos();
       document.addEventListener('DOMContentLoaded', function () { applyStyle(); fixVideos(); });
