@@ -28,7 +28,7 @@ enum Injection {
         '.ytm-app-promo,',
         'ytm-upsell-dialog-renderer { display: none !important; }',
         // Content was padded for the hidden bars
-        'ytm-app { padding-top: 0 !important; padding-bottom: 0 !important; }',
+        'ytm-app { padding-top: 0 !important; padding-bottom: 96px !important; }',
         '#app { margin-top: 0 !important; }',
         // Cheaper rendering: kill decorative animation work
         '* { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }'

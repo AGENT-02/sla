@@ -3,25 +3,23 @@ import WebKit
 import Combine
 
 enum YouTab: String, CaseIterable {
-    case home, shorts, create, subscriptions, you
+    case home, shorts, subscriptions, you
 
     var title: String {
         switch self {
         case .home: return "Home"
         case .shorts: return "Shorts"
-        case .create: return ""
         case .subscriptions: return "Subscriptions"
         case .you: return "You"
         }
     }
 
-    var symbol: String {
+    func symbol(selected: Bool) -> String {
         switch self {
-        case .home: return "house.fill"
-        case .shorts: return "play.rectangle.on.rectangle.fill"
-        case .create: return "plus.circle"
-        case .subscriptions: return "rectangle.stack.fill"
-        case .you: return "person.crop.circle.fill"
+        case .home: return selected ? "house.fill" : "house"
+        case .shorts: return selected ? "play.rectangle.fill" : "play.rectangle"
+        case .subscriptions: return selected ? "rectangle.stack.fill" : "rectangle.stack"
+        case .you: return selected ? "person.crop.circle.fill" : "person.crop.circle"
         }
     }
 
@@ -29,7 +27,6 @@ enum YouTab: String, CaseIterable {
         switch self {
         case .home: return "/"
         case .shorts: return "/shorts"
-        case .create: return "/upload"
         case .subscriptions: return "/feed/subscriptions"
         case .you: return "/feed/you"
         }
@@ -47,6 +44,7 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var selectedTab: YouTab = .home
     @Published var progress: Double = 0
     @Published var isLoading = false
+    @Published var isWatchPage = false
     private var cancellables = Set<AnyCancellable>()
 
     override init() {
@@ -122,6 +120,7 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
 
     private func syncTab(with url: URL?) {
         guard let path = url?.path else { return }
+        isWatchPage = path.hasPrefix("/watch")
         if path.hasPrefix("/shorts") { selectedTab = .shorts }
         else if path.hasPrefix("/feed/subscriptions") { selectedTab = .subscriptions }
         else if path.hasPrefix("/feed/you") || path.hasPrefix("/feed/library") { selectedTab = .you }

@@ -10,15 +10,23 @@ struct ContentView: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            if showSearch { searchBar } else { topBar }
-            progressBar
-            YouTubeWebView(webView: model.webView)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(bg)
-            tabBar
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if !model.isWatchPage {
+                    if showSearch { searchBar } else { topBar }
+                    progressBar
+                }
+                YouTubeWebView(webView: model.webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(bg)
+            }
+            if !model.isWatchPage {
+                tabPill
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .background(bg.ignoresSafeArea())
+        .animation(.easeInOut(duration: 0.25), value: model.isWatchPage)
     }
 
     // MARK: - Top bar (YouTube iOS style)
@@ -52,11 +60,6 @@ struct ContentView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 20, weight: .medium))
                     .foregroundColor(.white)
-            }
-            Button { model.open(tab: .you) } label: {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 26))
-                    .foregroundColor(Color(white: 0.75))
             }
         }
         .padding(.horizontal, 16)
@@ -117,36 +120,31 @@ struct ContentView: View {
         .frame(height: 2)
     }
 
-    // MARK: - Bottom tab bar
+    // MARK: - Floating tab pill (org YouTube style)
 
-    private var tabBar: some View {
-        VStack(spacing: 0) {
-            Divider().background(Color(white: 0.2))
-            HStack(alignment: .top, spacing: 0) {
-                ForEach(YouTab.allCases, id: \.self) { tab in
-                    Button { model.open(tab: tab) } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: tab.symbol)
-                                .font(.system(size: tab == .create ? 30 : 21,
-                                              weight: tab == .create ? .light : .regular))
-                            if !tab.title.isEmpty {
-                                Text(tab.title)
-                                    .font(.system(size: 10))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                                    .allowsTightening(true)
-                            }
-                        }
-                        .foregroundColor(model.selectedTab == tab ? .white : Color(white: 0.85))
+    private var tabPill: some View {
+        HStack(spacing: 0) {
+            ForEach(YouTab.allCases, id: \.self) { tab in
+                Button { model.open(tab: tab) } label: {
+                    Image(systemName: tab.symbol(selected: model.selectedTab == tab))
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundColor(model.selectedTab == tab ? .white : Color(white: 0.55))
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 7)
+                        .frame(height: 56)
                         .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.bottom, 4)
         }
-        .background(bg)
+        .padding(.horizontal, 8)
+        .background(
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule().fill(Color(white: 0.12).opacity(0.55)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+                .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        )
+        .padding(.horizontal, 28)
+        .padding(.bottom, 10)
     }
 }
