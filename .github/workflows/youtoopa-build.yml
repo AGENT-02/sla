@@ -1,0 +1,50 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [youtoopa]
+    paths: ["youtoopa/**", ".github/workflows/youtoopa-build.yml"]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate app icon if missing
+        run: |
+          ICON="youtoopa/YouToopa/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+          if [ ! -f "$ICON" ]; then
+            python3 - "$ICON" <<'PYEOF'
+          import struct, sys, zlib
+
+          S = 1024
+          rows = []
+          for y in range(S):
+              row = bytearray()
+              for x in range(S):
+                  # white play triangle centered
+                  in_tri = 380 <= x <= 700 and abs(y - 512) <= (700 - x) * 0.62
+                  row += bytes((255, 255, 255, 255) if in_tri else (255, 0, 0, 255))
+              rows.append(b"\x00" + bytes(row))
+          raw = b"".join(rows)
+
+          def chunk(tag, data):
+              c = struct.pack(">I", len(data)) + tag + data
+              return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+          png = b"\x89PNG\r\n\x1a\n"
+          png += chunk(b"IHDR", struct.pack(">IIBBBBB", S, S, 8, 6, 0, 0, 0))
+          png += chunk(b"IDAT", zlib.compress(raw, 6))
+          png += chunk(b"IEND", b"")
+          open(sys.argv[1], "wb").write(png)
+          print("generated", sys.argv[1], len(png), "bytes")
+          PYEOF
+          fi
+      - name: Build unsigned IPA
+        run: bash youtoopa/build.sh
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouToopa-unsigned-ipa
+          path: youtoopa/YouToopa.ipa
