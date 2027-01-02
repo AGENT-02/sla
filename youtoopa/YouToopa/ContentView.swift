@@ -22,6 +22,17 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(bg)
             }
+            if let dbg = model.debugText {
+                Text(dbg)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.green)
+                    .padding(6)
+                    .background(Color.black.opacity(0.75))
+                    .cornerRadius(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 8)
+                    .padding(.bottom, model.isWatchPage ? 24 : 110)
+            }
             if !model.isWatchPage {
                 tabPill
                     .transition(.move(edge: .bottom).combined(with: .opacity))

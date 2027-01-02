@@ -148,6 +148,21 @@ enum Injection {
         };
       } catch (e) {}
 
+      function ytdebug(msg) {
+        try { window.webkit.messageHandlers.ytdebug.postMessage(msg); } catch (e) {}
+      }
+      document.addEventListener('play', function (e) {
+        try {
+          var v = e.target;
+          var vids = document.querySelectorAll('video');
+          ytdebug('play vids=' + vids.length +
+            ' playsinline=' + (v.getAttribute && v.getAttribute('playsinline')) +
+            ' mode=' + (v.webkitPresentationMode || '?') +
+            ' ua=' + navigator.userAgent.slice(0, 60));
+        } catch (err) { ytdebug('play err ' + err); }
+      }, true);
+      ytdebug('inject ok ' + location.pathname);
+
       applyStyle();
       fixVideos();
       document.addEventListener('DOMContentLoaded', function () { applyStyle(); fixVideos(); });
