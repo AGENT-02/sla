@@ -33,7 +33,7 @@ enum YouTab: String, CaseIterable {
     }
 }
 
-final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
+final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
     // m.youtube.com: the mobile site is far lighter than desktop www,
     // its layout is designed for phone widths, and it supports
     // Home / Shorts / Subscriptions / You routes. Desktop www in a
@@ -45,6 +45,7 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var progress: Double = 0
     @Published var isLoading = false
     @Published var isWatchPage = false
+    @Published var isFakeFullscreen = false
     private var cancellables = Set<AnyCancellable>()
 
     override init() {
@@ -67,6 +68,7 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
         super.init()
 
         webView.navigationDelegate = self
+        webView.configuration.userContentController.add(WeakScriptHandler(self), name: "ytfs")
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.backgroundColor = UIColor(red: 15/255, green: 15/255, blue: 15/255, alpha: 1)
         webView.backgroundColor = webView.scrollView.backgroundColor
@@ -116,6 +118,12 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate {
               let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
         else { return }
         load(path: "/results?search_query=\(encoded)")
+    }
+
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        guard m.name == "ytfs" else { return }
+        let on = (m.body as? String) == "on"
+        DispatchQueue.main.async { [weak self] in self?.isFakeFullscreen = on }
     }
 
     private func syncTab(with url: URL?) {
@@ -174,4 +182,12 @@ struct YouTubeWebView: UIViewRepresentable {
     let webView: WKWebView
     func makeUIView(context: Context) -> WKWebView { webView }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ t: WKScriptMessageHandler) { target = t }
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        target?.userContentController(c, didReceive: m)
+    }
 }

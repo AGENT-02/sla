@@ -31,7 +31,13 @@ enum Injection {
         'ytm-app { padding-top: 0 !important; padding-bottom: 96px !important; }',
         '#app { margin-top: 0 !important; }',
         // Cheaper rendering: kill decorative animation work
-        '* { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }'
+        '* { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }',
+        // Fake web fullscreen (org-style): player fills viewport,
+        // native AVPlayer never engages.
+        'html.ytfs-on, html.ytfs-on body { overflow: hidden !important; }',
+        'html.ytfs-on .ytfs-player { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100dvh !important; max-width: none !important; max-height: none !important; z-index: 2147483646 !important; background: #000 !important; margin: 0 !important; }',
+        'html.ytfs-on .ytfs-player video { width: 100% !important; height: 100% !important; object-fit: contain !important; }',
+        '#ytfs-close { position: fixed !important; top: calc(env(safe-area-inset-top, 0px) + 10px) !important; left: 12px !important; z-index: 2147483647 !important; width: 38px !important; height: 38px !important; border-radius: 19px !important; background: rgba(0,0,0,0.55) !important; color: #fff !important; font-size: 20px !important; line-height: 38px !important; text-align: center !important; border: none !important; }'
       ].join('\n');
 
       function applyStyle() {
@@ -62,21 +68,59 @@ enum Injection {
         } catch (e) {}
       }
 
-      // Fullscreen guard: YouTube's mobile player calls
-      // webkitEnterFullscreen on tap, which iOS turns into the
-      // native AVPlayer UI. Block it unless the user actually
-      // tapped YouTube's own fullscreen button (flag window 1s).
-      var allowFullscreenUntil = 0;
+      // Fullscreen: native AVPlayer paths are ALWAYS blocked.
+      // Tapping YouTube's fullscreen button toggles fake web
+      // fullscreen instead (player fixed to viewport, org-style).
+      var ytfsOn = false;
+      function ytfsNotify() {
+        try { window.webkit.messageHandlers.ytfs.postMessage(ytfsOn ? 'on' : 'off'); } catch (e) {}
+      }
+      function ytfsPlayer() {
+        var v = document.querySelector('video');
+        var el = v && v.closest ? v.closest('#player, .html5-video-player, ytm-player, #movie_player') : null;
+        return el || document.querySelector('#player, .html5-video-player, ytm-player, #movie_player');
+      }
+      function ytfsSet(on) {
+        ytfsOn = on;
+        var el = ytfsPlayer();
+        document.documentElement.classList.toggle('ytfs-on', on);
+        if (el) el.classList.toggle('ytfs-player', on);
+        var close = document.getElementById('ytfs-close');
+        if (on && !close) {
+          close = document.createElement('button');
+          close.id = 'ytfs-close';
+          close.textContent = '\u2715';
+          close.addEventListener('click', function (e) {
+            e.preventDefault(); e.stopPropagation(); ytfsSet(false);
+          }, true);
+          document.body.appendChild(close);
+        } else if (!on && close) {
+          close.remove();
+        }
+        try {
+          if (on && screen.orientation && screen.orientation.lock) {
+            var pr = screen.orientation.lock('landscape');
+            if (pr && pr.catch) pr.catch(function () {});
+          } else if (!on && screen.orientation && screen.orientation.unlock) {
+            screen.orientation.unlock();
+          }
+        } catch (e) {}
+        ytfsNotify();
+        window.dispatchEvent(new Event('resize'));
+      }
       document.addEventListener('click', function (e) {
         try {
           var t = e.target;
           var btn = t && t.closest
             ? t.closest('.fullscreen-icon, button[aria-label*="fullscreen" i], [aria-label*="full screen" i]')
             : null;
-          if (btn) allowFullscreenUntil = Date.now() + 1000;
+          if (btn) {
+            e.preventDefault();
+            e.stopPropagation();
+            ytfsSet(!ytfsOn);
+          }
         } catch (err) {}
       }, true);
-      function fullscreenAllowed() { return Date.now() < allowFullscreenUntil; }
       // Capture-phase play listener: stamp playsinline on the
       // target before playback progresses, even for videos the
       // observer/interval hasn't seen yet.
@@ -94,7 +138,7 @@ enum Injection {
         var origEnterFS = HTMLVideoElement.prototype.webkitEnterFullscreen;
         if (origEnterFS) {
           HTMLVideoElement.prototype.webkitEnterFullscreen = function () {
-            if (!fullscreenAllowed()) return;
+            return;
             return origEnterFS.apply(this, arguments);
           };
         }
@@ -107,14 +151,14 @@ enum Injection {
         var origSetMode = HTMLVideoElement.prototype.webkitSetPresentationMode;
         if (origSetMode) {
           HTMLVideoElement.prototype.webkitSetPresentationMode = function (mode) {
-            if (mode === 'fullscreen' && !fullscreenAllowed()) return;
+            if (mode === 'fullscreen') return;
             return origSetMode.apply(this, arguments);
           };
         }
         var origEnterFSCap = HTMLVideoElement.prototype.webkitEnterFullScreen;
         if (origEnterFSCap) {
           HTMLVideoElement.prototype.webkitEnterFullScreen = function () {
-            if (!fullscreenAllowed()) return;
+            return;
             return origEnterFSCap.apply(this, arguments);
           };
         }
@@ -123,14 +167,14 @@ enum Injection {
         var origReqFS = Element.prototype.requestFullscreen;
         if (origReqFS) {
           Element.prototype.requestFullscreen = function () {
-            if (!fullscreenAllowed()) return Promise.resolve();
+            return Promise.resolve();
             return origReqFS.apply(this, arguments);
           };
         }
         var origWebkitReqFS = Element.prototype.webkitRequestFullscreen;
         if (origWebkitReqFS) {
           Element.prototype.webkitRequestFullscreen = function () {
-            if (!fullscreenAllowed()) return;
+            return;
             return origWebkitReqFS.apply(this, arguments);
           };
         }

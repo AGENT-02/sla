@@ -14,7 +14,7 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
-                if !model.isWatchPage {
+                if !model.isWatchPage && !model.isFakeFullscreen {
                     if showSearch { searchBar } else { topBar }
                     progressBar
                 }
@@ -22,13 +22,15 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(bg)
             }
-            if !model.isWatchPage {
+            if !model.isWatchPage && !model.isFakeFullscreen {
                 tabPill
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .background(bg.ignoresSafeArea())
         .animation(.easeInOut(duration: 0.25), value: model.isWatchPage)
+        .animation(.easeInOut(duration: 0.25), value: model.isFakeFullscreen)
+        .statusBarHidden(model.isFakeFullscreen)
     }
 
     // MARK: - Top bar (YouTube iOS style)
